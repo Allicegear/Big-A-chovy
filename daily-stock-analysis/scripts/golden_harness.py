@@ -123,6 +123,34 @@ def _make_frozen_datetime(t0: float):
 
 
 @contextlib.contextmanager
+def import_clock(epoch: float):
+    """导入被测模块期间使用"录制当天"的时钟，让回放不依赖今天是几号。
+
+    有些模块在**导入时**就读运行状态并比较日期：看板引擎的 ``_load_kline_cache`` 只在
+    缓存文件日期等于"今天"时才加载。基线录于 2026-10-31，种子缓存文件日期也是当天；
+    换一天回放，导入时日期对不上，缓存被整体丢弃，引擎改走联网路径，结果全变。
+    因此导入阶段把 ``time.time`` 与 ``datetime.datetime`` 都冻结到录制时刻，导入完成后
+    立即还原各模块里被换成冻结类的 ``datetime`` 引用（运行阶段由 frozen_clock 接管）。
+    """
+    frozen = _make_frozen_datetime(epoch)
+    real = _dt.datetime
+    patches = [mock.patch("time.time", lambda: epoch), mock.patch.object(_dt, "datetime", frozen)]
+    for p in patches:
+        p.start()
+    try:
+        yield
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        for mod in list(sys.modules.values()):
+            try:
+                if mod is not None and getattr(mod, "datetime", None) is frozen:
+                    setattr(mod, "datetime", real)
+            except Exception:
+                continue
+
+
+@contextlib.contextmanager
 def frozen_clock(t0: float):
     """冻结墙钟：time.time 与所有已加载模块里的 ``datetime`` 类名引用。
 
@@ -325,9 +353,14 @@ def run_scenario_in_process(name: str, mode: str, cassette_path: Path, out_dir: 
         cassette = Cassette()
     spec = SCENARIOS[name]
 
-    # 先导入全部被测模块，frozen_clock 才能覆盖它们模块级的 ``datetime`` 引用
-    import a_share_daily_screen  # noqa: F401
-    import realtime_engine  # noqa: F401
+    # 先导入全部被测模块，frozen_clock 才能覆盖它们模块级的 ``datetime`` 引用。
+    # 回放时导入阶段使用录制当天的时钟（见 import_clock）；录制时本来就是真实当天。
+    wall = None
+    if mode == "replay":
+        wall = _dt.datetime.fromisoformat(stored["meta"]["recorded_wall"]).timestamp()
+    with (import_clock(wall) if wall is not None else contextlib.nullcontext()):
+        import a_share_daily_screen  # noqa: F401
+        import realtime_engine  # noqa: F401
     with frozen_clock(t0):
         patches = _install_seams(cassette, mode)
         try:
