@@ -108,16 +108,6 @@ from screening.sources.flow import (  # noqa: E402,F401
     fetch_daily_main_flow_history,
 )
 
-DECISION_CASH = "cash"
-DECISION_OBSERVE = "observe"
-DECISION_LOW_ABSORB = "low_absorb_only"
-DECISION_TRIAL = "trial_entry_allowed"
-DECISION_AVOID = RISK_AVOID
-
-TIER_STRICT = "strict"
-TIER_HOPEFUL = "hopeful"
-TIER_AVOID = RISK_AVOID
-
 # 本轮警告列表与各数据源模块共用同一对象，定义在 screening/market_warnings.py
 from screening.market_warnings import MARKET_WARNINGS  # noqa: E402,F401
 
