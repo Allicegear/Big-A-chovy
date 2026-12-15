@@ -495,6 +495,9 @@ def _same_content(pa: Path, pb: Path) -> bool:
 
     JSON 对象的键顺序不参与比较：公告核验并发执行，缓存/结果字典按线程完成
     先后插入，生产中本就不固定（两次回放实测仅此差异）。列表顺序仍须一致。
+
+    例外：``misses.json``（回放时未录制的请求）按集合比较。它按线程完成顺序追加，
+    录制时腾讯 K 线熔断的时机取决于线程调度，次序不稳定；内容（哪些请求没录到）才有意义。
     """
     raw_a, raw_b = pa.read_bytes(), pb.read_bytes()
     if raw_a == raw_b:
@@ -502,9 +505,12 @@ def _same_content(pa: Path, pb: Path) -> bool:
     if pa.suffix != ".json":
         return False
     try:
-        return json.loads(raw_a) == json.loads(raw_b)
+        a, b = json.loads(raw_a), json.loads(raw_b)
     except ValueError:
         return False
+    if pa.name == "misses.json" and isinstance(a, list) and isinstance(b, list):
+        return sorted(map(str, a)) == sorted(map(str, b))
+    return a == b
 
 
 def _json_paths_diff(a: Any, b: Any, path: str, out: List[str]) -> None:
