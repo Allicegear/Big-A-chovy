@@ -94,9 +94,13 @@ def evaluate_watchlist_breakout_states(
     - 至少 2 个来源行情时间递增的快照确认；重复消费同一行情不计数
     - avoid 一票否决
     - 超过追高禁区、跌回触发价或 5 分钟转负立即降级重置
+    - last_selected_date：该股票最近一次出现在本轮 build_watchlist 新候选里的日期。只记录、
+      不据此剔除；沿用昨日的老股票保持原日期，旧状态没有该字段则为 None（不凭空补成今天）
     """
     breakout_cfg = RULE_CONFIG["screening"]["breakout"]
     now_text = now.strftime("%Y-%m-%d %H:%M:%S")
+    now_date = now.strftime("%Y-%m-%d")
+    selected_now = {item.get("code") for item in watchlist_items if item.get("code")}
     now_minutes = now.hour * 60 + now.minute
     is_morning_observe = (
         _clock_minutes(str(breakout_cfg["morning_observe_start"]))
@@ -306,6 +310,9 @@ def evaluate_watchlist_breakout_states(
         ):
             last_snapshot_id = source_snapshot_id
 
+        # 最近入选日期：本轮刚被筛选条件选中才更新；沿用的老股票保持原值（旧状态无此字段则为 None）
+        last_selected_date = now_date if code in selected_now else prev.get("last_selected_date")
+
         # 更新状态持久化
         item_state = {
             "code": code,
@@ -328,6 +335,7 @@ def evaluate_watchlist_breakout_states(
             "risk_status": risk,
             "status_note": status_note,
             "last_updated": now_text,
+            "last_selected_date": last_selected_date,
             "last_snapshot_id": last_snapshot_id,
         }
         next_state[code] = item_state
@@ -342,6 +350,7 @@ def evaluate_watchlist_breakout_states(
             "dominance_label": dom_label,
             "risk_status": risk,
             "status_note": status_note,
+            "last_selected_date": last_selected_date,
         })
         evaluated_watchlist.append(item_copy)
 
