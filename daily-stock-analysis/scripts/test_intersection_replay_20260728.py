@@ -82,7 +82,8 @@ def mk(code, name, price, change, **kw):
 def m5(vol, close, vwap, age=30.0, status="fresh", bar="13:40"):
     """构造 minute_map 条目（状态机期望的字段结构）。"""
     return {
-        "status": status, "age_seconds": age, "last_bar_at": bar,
+        # 引擎给出的是带时区的完整时间；状态机要据此判断"分钟K是否有新证据"
+        "status": status, "age_seconds": age, "last_bar_at": f"2026-07-28T{bar}:00+08:00",
         "close_5m": close, "vwap_5m": vwap, "vol_5m": vol,
         "fetch_status": "ok", "last_success_at": None, "error": None,
     }
@@ -229,6 +230,9 @@ def _run_timeline() -> None:
                 continue
             r = asdict(e)
             r["resonance"] = resonance_by_code[e.code]
+            # 个股来源行情时间：每个快照递增。连续确认只认"同一只股票出现新行情"，
+            # 缺失或不递增都不计次（对方并入的确认计数规则）。
+            r["timestamp"] = now.timestamp()
             strict_ultra_rows.append(r)
         confirmation_codes = {e.code for e in enriched if screen.trend_confirm_relaxed(e)}
         pre = screen.compute_pre_intersection(strict_ultra_rows, confirmation_codes, {}, cfg)

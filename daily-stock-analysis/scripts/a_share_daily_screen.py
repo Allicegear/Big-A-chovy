@@ -49,10 +49,15 @@ from tools.data_sources.http import project_http_client  # noqa: E402
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import eastmoney_registry  # noqa: E402  东财端点注册表 + 全局请求预算/429冷却
 import tencent_kline  # noqa: E402
 import runtime_paths  # noqa: E402  运行状态路径唯一来源（A_SHARE_STATE_DIR 可定向到临时目录）
 import state_commit  # noqa: E402  回合状态提交门（超时轮不得提交运行状态）
 import tls_context  # noqa: E402  TLS 校验上下文唯一来源（默认校验证书）
+
+# 东财每轮请求预算（登记簿 GLOBAL_EM_BUDGET 在每轮开始时按此重置）
+EM_MAX_REQUESTS_PER_ROUND = 400
+EM_FAST_TRACK_RESERVED_REQUESTS = 8
 
 RISK_CONFIG = RULE_CONFIG["risk"]
 SCREENING_CONFIG = RULE_CONFIG["screening"]
@@ -80,17 +85,23 @@ from screening.net import (  # noqa: E402,F401
     SSL_CONTEXT,
     UA,
     NetworkUnavailable,
+    _BUDGET_CTX,
+    _BudgetCategoryScope,
     _EM_COOLDOWN_BACKOFF,
     _EM_COOLDOWN_FILE,
     _HOST_COOLDOWN,
     _HOST_FAILURES,
+    _current_budget_category,
     _em_clear_cooldown,
     _em_in_cooldown,
     _em_read_cooldown,
     _em_set_cooldown,
+    _get_thread_session,
+    _is_eastmoney_url,
     _mark_host_failed,
     _mark_host_ok,
     _rank_urls,
+    _reset_thread_session,
     _system_proxy_url,
     build_url_opener,
     fetch_json,
@@ -103,8 +114,10 @@ from screening.net import (  # noqa: E402,F401
 from screening.sources.flow import (  # noqa: E402,F401
     EM_FFLOW_DAILY_URLS,
     LOW_OPEN_DAILY_FLOW_CACHE_SECONDS,
+    LOW_OPEN_DAILY_FLOW_ENDPOINT_DEGRADE_SECONDS,
     LOW_OPEN_DAILY_FLOW_MAX_CODES_PER_ROUND,
     LOW_OPEN_DAILY_FLOW_SESSIONS,
+    LOW_OPEN_WASH_MAX_SECONDS,
     fetch_daily_main_flow_history,
 )
 
@@ -149,6 +162,7 @@ from screening.sources.market import (  # noqa: E402,F401
     EASTMONEY_UT,
     INDEX_SECIDS,
     INDEX_URLS,
+    MARKET_FETCH_MAX_SPAN_SECONDS,
     MARKET_FETCH_STATUS,
     SECTOR_BOARDS_STATUS,
     SECTOR_BOARD_FIELDS,
@@ -240,6 +254,7 @@ from screening.sources.kline import (  # noqa: E402,F401
     _tencent_kline_ready,
     enrich,
     enrich_all,
+    enrich_with_kline,
     fetch_kline,
     kline_source_summary,
     parse_k_rows,
@@ -291,9 +306,11 @@ def market_summary(
     if fallback_source:
         quality_reasons.append("备用行情未提供可校验总数、兼容量比、主力资金和行业字段")
     elif fetch_status and fetch_status.get("complete") is False:
+        extra_reasons = fetch_status.get("integrity_reasons") or []
+        detail_suffix = f"：{'；'.join(extra_reasons)}" if extra_reasons else ""
         quality_reasons.append(
             "行情全量快照不完整"
-            f"（{fetch_status.get('received_pages', 0)}/{fetch_status.get('expected_pages', '?')}页）"
+            f"（{fetch_status.get('received_pages', 0)}/{fetch_status.get('expected_pages', '?')}页{detail_suffix}）"
         )
     if not provider_complete and not fallback_source:
         quality_reasons.append(f"服务端总数{provider_total}，本次仅取得{len(rows)}条")
@@ -481,6 +498,7 @@ from screening.intersection import (  # noqa: E402,F401
     PHASE_RETEST_READY,
     PHASE_WAIT_RETEST,
     _LEGACY_PHASE_MAP,
+    _breakout_snapshot_epoch,
     _canonical_phase,
     _clock_minutes,
     _config_is_safe,
@@ -517,7 +535,6 @@ def _sanitize_for_json(obj: Any) -> Any:
 # 状态文件路径请改 watchlist 模块上的属性（改门面不会生效）。
 from screening.watchlist import (  # noqa: E402,F401
     WATCHLIST_BREAKOUT_STATE_PATH,
-    _breakout_snapshot_epoch,
     build_watchlist,
     evaluate_watchlist_breakout_states,
     load_watchlist_breakout_state,
@@ -684,6 +701,7 @@ class ScreeningHooks:
     announce_progress: Optional[Callable[[int, int, str, str, str], None]] = None
     state_commit: Optional[state_commit.RoundCommit] = None
     fetch_kline_fn: Optional[Callable[..., Any]] = None
+    snapshot_kline_fn: Optional[Callable[..., Any]] = None
     source_suffix: str = ""
     extra_meta: Any = None                      # dict 或返回 dict 的可调用对象
     build_extras: Optional[Callable[..., Dict[str, Any]]] = None
@@ -729,13 +747,24 @@ def run_screening_core(
 
     set_network_mode(params.network_mode)
     MARKET_WARNINGS.clear()
+    eastmoney_registry.GLOBAL_EM_BUDGET.reset(
+        max_requests=EM_MAX_REQUESTS_PER_ROUND,
+        clear_cooldown=False,
+        fast_track_reserve=EM_FAST_TRACK_RESERVED_REQUESTS,
+    )
 
     t0 = time.time()
+    stage_timings: Dict[str, float] = {}
+
+    t_stage = time.time()
     market, total = fetch_market()
     market_fetch_status = get_market_fetch_status()
     fallback_snapshot = market_fetch_status.get("source") == "sina_fallback"
-    hooks.log_line(f"[计时] 行情分页: {time.time() - t0:.1f}s  ({len(market)} 条)")
+    stage_timings["market_pagination"] = round(time.time() - t_stage, 2)
+    capture_dir = os.environ.get("A_SHARE_FUNDS_CAPTURE_DIR", "").strip()
+    hooks.log_line(f"[计时] 行情分页: {stage_timings['market_pagination']:.1f}s  ({len(market)} 条)")
 
+    t_stage = time.time()
     if fallback_snapshot:
         indices_raw: List[Dict[str, Any]] = []
         sector_boards: List[Dict[str, Any]] = []
@@ -743,16 +772,36 @@ def run_screening_core(
     else:
         indices_raw = fetch_indices()
         sector_boards = fetch_sector_indices()
+    stage_timings["indices_and_boards"] = round(time.time() - t_stage, 2)
+    hooks.log_line(f"[计时] 指数板块: {stage_timings['indices_and_boards']:.1f}s")
 
+    if capture_dir:
+        from fund_market_replay import append_capture
+
+        from sector_funds import normalize
+        try:
+            append_capture(
+                capture_dir, market, market_fetch_status, total,
+                normalize_boards(params.enabled_boards), board_of, time.time(),
+                sectors=normalize(sector_boards, SECTOR_BOARDS_STATUS),
+            )
+        except OSError as exc:
+            hooks.log_line(f"资金回放录制失败: {exc}")
     boards_in_use = normalize_boards(params.enabled_boards)
     mode_list = ["all"] if modes == {"strict", "low", "watchlist"} else sorted(modes)
     prefetch = filter_prefetch(market, mode_list, boards=boards_in_use)
-    enriched, errors = enrich_all(prefetch, max(1, params.workers), hooks.fetch_kline_fn)
-    hooks.log_line(f"[计时] K线增强: {time.time() - t0:.1f}s  ({len(enriched)} 只)")
+    t_stage = time.time()
+    if (hooks.snapshot_kline_fn and market_fetch_status.get("complete")
+            and market_fetch_status.get("source") == "eastmoney_push2"):
+        enriched, errors = enrich_all(prefetch, max(1, params.workers), hooks.fetch_kline_fn, hooks.snapshot_kline_fn)
+    else:
+        enriched, errors = enrich_all(prefetch, max(1, params.workers), hooks.fetch_kline_fn)
     if hooks.on_enriched is not None:
         hooks.on_enriched({e.code: e for e in enriched})
     if hooks.save_kline_cache is not None:
         hooks.save_kline_cache()
+    stage_timings["kline_enrich"] = round(time.time() - t_stage, 2)
+    hooks.log_line(f"[计时] K线增强: {stage_timings['kline_enrich']:.1f}s  ({len(enriched)} 只)")
 
     if fallback_snapshot:
         MARKET_WARNINGS.append(
@@ -763,6 +812,7 @@ def run_screening_core(
     stats = sector_stats(market, breadth, boards=boards_in_use)
 
     # --- capital flow: load history, compute increments, classify ---
+    t_stage = time.time()
     flow_history = load_flow_history()
     has_snapshot = bool(flow_history)
     latest_ts = max([r.get("f124") or 0 for r in market] or [0])
@@ -786,12 +836,23 @@ def run_screening_core(
         MARKET_WARNINGS.append(
             "超大单为负（框架一票否决，禁止正式买入建议）：" + "、".join(vetoed_codes)
         )
-    save_flow_history(enriched, flow_history, hooks.state_commit)
+    incomplete_snapshot = market_fetch_status.get("complete") is False
+    if incomplete_snapshot or fallback_snapshot:
+        flow_history_saved = False
+        MARKET_WARNINGS.append(
+            "行情快照不完整或已降级，已跳过写入正式 5/15 分钟资金基准，避免污染后续增量计算。"
+        )
+    else:
+        save_flow_history(enriched, flow_history, hooks.state_commit)
+        flow_history_saved = True
+    stage_timings["flow_baseline"] = round(time.time() - t_stage, 2)
     hooks.log_line(
-        f"[计时] 资金流向: 历史{'有' if has_snapshot else '无'} ({len(flow_history)} 只)"
+        f"[计时] 资金流向: {stage_timings['flow_baseline']:.1f}s  "
+        f"历史{'有' if has_snapshot else '无'} ({len(flow_history)} 只)"
         f"；分钟序列补齐 {flow_minute_filled} 只"
     )
 
+    t_pool_start = time.time()
     after_1420 = is_after_tail_risk(ts)
 
     # ── 完整候选池：排序后保留全量，top 只在最后裁剪展示 ──────────────
@@ -943,6 +1004,12 @@ def run_screening_core(
         if row.get("code")
     })
 
+    stage_timings["pool_build"] = round(time.time() - t_pool_start, 2)
+    t_wash_start = time.time()
+    low_open_wash = low_open_wash_rows(enriched, expected_date=ts.strftime("%Y-%m-%d"))
+    stage_timings["low_open_wash"] = round(time.time() - t_wash_start, 2)
+    hooks.log_line(f"[计时] 候选池构建: {stage_timings['pool_build']:.1f}s；低开洗盘: {stage_timings['low_open_wash']:.1f}s")
+
     extra_meta = hooks.extra_meta
     if callable(extra_meta):
         extra_meta = extra_meta()
@@ -998,8 +1065,9 @@ def run_screening_core(
         "watchlist": raw_watchlist,
         "sector_indices": sector_indices,
         "has_snapshot": has_snapshot,
+        "flow_history_saved": flow_history_saved,
         "flow_minute_filled": flow_minute_filled,
-        "low_open_wash": low_open_wash_rows(enriched, expected_date=ts.strftime("%Y-%m-%d")),
+        "low_open_wash": low_open_wash,
     }
 
     # 看板专有列表（负超单观察等）在公告核验前并入，确保它们与正式池读到同一份风险结果。
@@ -1046,6 +1114,20 @@ def run_screening_core(
         pass
     result["flow_detail"] = flow_detail
 
+    # Yesterday's retained watchlist is also evaluated below. Include its
+    # codes in the same announcement check before evaluating that state.
+    holding_codes = load_holding_codes()
+    wl_state_payload = load_watchlist_breakout_state()
+    prev_wl_items = prune_state_by_boards(
+        wl_state_payload.get("items") or {}, boards_in_use, holding_codes
+    )
+    raw_watchlist_codes = {str(row.get("code")) for row in raw_watchlist}
+    result["watchlist"] = raw_watchlist + [
+        {"code": code, "name": item.get("name") or code}
+        for code, item in prev_wl_items.items()
+        if code not in raw_watchlist_codes
+    ]
+
     # --- 公告风控查询与统一门槛处理 ---
     if not params.skip_announcements:
         t_ann_start = time.time()
@@ -1056,8 +1138,10 @@ def run_screening_core(
             progress_callback=hooks.announce_progress,
         )
         apply_announcement_pool_gates(result)
-        hooks.log_line(f"[计时] 公告检查: {time.time() - t_ann_start:.1f}s")
+        stage_timings["announcements"] = round(time.time() - t_ann_start, 2)
+        hooks.log_line(f"[计时] 公告检查: {stage_timings['announcements']:.1f}s")
     else:
+        stage_timings["announcements"] = 0.0
         result["announcement_check_available"] = False
         result["announcement_unknown_codes"] = sorted({
             str(row.get("code"))
@@ -1066,6 +1150,7 @@ def run_screening_core(
             if _row_risk_status(row) == RISK_UNKNOWN
         })
         apply_announcement_pool_gates(result)
+    t_post_start = time.time()
 
     # 汇总统一公告风控字典。公告查询结果是唯一权威来源；其它池子只
     # 用来补齐查询结果缺失的代码，且缺失状态一律 unknown（fail-closed）。
@@ -1111,11 +1196,6 @@ def run_screening_core(
 
     # 观察池构建与突破状态机评估（在公告检查之后执行，接入真实风控）
     # 持仓代码只用于状态剔除时保留监控（取消交易板不等于停止监控已持仓）
-    holding_codes = load_holding_codes()
-    wl_state_payload = load_watchlist_breakout_state()
-    prev_wl_items = prune_state_by_boards(
-        wl_state_payload.get("items") or {}, boards_in_use, holding_codes
-    )
     is_today = (wl_state_payload.get("date") == ts.strftime("%Y-%m-%d"))
     if not is_today and prev_wl_items:
         # 跨日：保留昨日设定的触发价基准，重置日内确认计数为0
@@ -1175,7 +1255,14 @@ def run_screening_core(
     # 每行标注交易板（三板同表时必须可辨）。放在最后：资金优选、交集状态机、
     # 观察池突破升级后的观察池都是在此之后才生成的派生栏目，早标注会漏掉它们。
     stamp_board_fields(result)
-    result["meta"]["elapsed_seconds"] = round(time.time() - t0, 1)
+    stage_timings["post_processing"] = round(time.time() - t_post_start, 2)
+    stage_timings["total"] = round(time.time() - t0, 2)
+    accounted = sum(v for k, v in stage_timings.items() if k != "total")
+    stage_timings["other_overhead"] = round(max(0.0, stage_timings["total"] - accounted), 2)
+    result["meta"]["stage_timings"] = stage_timings
+    result["meta"]["eastmoney_budget"] = eastmoney_registry.GLOBAL_EM_BUDGET.snapshot()
+    result["meta"]["elapsed_seconds"] = round(stage_timings["total"], 1)
+    hooks.log_line(f"[计时] 排名状态机: {stage_timings['post_processing']:.1f}s")
     hooks.log_line(f"[计时] 总计: {result['meta']['elapsed_seconds']:.1f}s")
     return result
 

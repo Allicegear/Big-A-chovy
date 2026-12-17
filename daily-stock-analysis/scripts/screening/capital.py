@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,6 +23,7 @@ from screening.risk import RISK_CLEAN, _row_risk_status  # noqa: E402
 from screening.rules import has_resonance  # noqa: E402
 from screening.sources.flow import (  # noqa: E402
     LOW_OPEN_DAILY_FLOW_MAX_CODES_PER_ROUND,
+    LOW_OPEN_WASH_MAX_SECONDS,
     _flow_minute_series_for,
     _note_low_absorb_unverified,
     fetch_daily_main_flow_history,
@@ -112,18 +114,25 @@ def _qualifies_low_open_wash(e: "Enriched", daily_flow: Optional[Dict[str, Any]]
 
 
 def low_open_wash_rows(
-    enriched: List["Enriched"], expected_date: Optional[str] = None
+    enriched: List["Enriched"], expected_date: Optional[str] = None,
+    *, max_seconds: float = LOW_OPEN_WASH_MAX_SECONDS,
 ) -> List[Dict[str, Any]]:
     """Return qualified and pending low-open observations with honest 20-day status."""
     out: List[Dict[str, Any]] = []
     requested_codes: set[str] = set()
     market_date = str(expected_date or "")[:10]
+    deadline = time.monotonic() + max(0.1, float(max_seconds))
     for e in enriched:
         if not _low_open_wash_current_conditions(e):
             continue
         asof = market_date or str(getattr(e, "kdate", "") or "")[:10]
-        can_request = e.code in requested_codes or len(requested_codes) < LOW_OPEN_DAILY_FLOW_MAX_CODES_PER_ROUND
-        daily_flow = fetch_daily_main_flow_history(e.code, asof, allow_request=can_request)
+        within_time = time.monotonic() < deadline
+        can_request = within_time and (
+            e.code in requested_codes or len(requested_codes) < LOW_OPEN_DAILY_FLOW_MAX_CODES_PER_ROUND
+        )
+        daily_flow = fetch_daily_main_flow_history(
+            e.code, asof, allow_request=can_request, deadline=deadline
+        )
         if daily_flow.get("_request_made"):
             requested_codes.add(e.code)
         if daily_flow.get("status") == "complete" and not _qualifies_low_open_wash(e, daily_flow):

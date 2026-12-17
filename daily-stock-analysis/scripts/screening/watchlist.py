@@ -26,7 +26,7 @@ from tools.rule_config import RULE_CONFIG  # noqa: E402
 import runtime_paths  # noqa: E402  运行状态路径唯一来源
 import state_commit  # noqa: E402  回合状态提交门
 from screening.capital import evaluate_dominance_type  # noqa: E402
-from screening.intersection import _clock_minutes  # noqa: E402
+from screening.intersection import _breakout_snapshot_epoch, _clock_minutes  # noqa: E402
 from screening.model import Enriched  # noqa: E402
 from screening.risk import RISK_AVOID, RISK_CLEAN, RISK_UNKNOWN, _row_risk_status  # noqa: E402
 from screening.rules import has_resonance  # noqa: E402
@@ -59,22 +59,6 @@ def save_watchlist_breakout_state(
     state_commit.write_or_stage(
         commit, WATCHLIST_BREAKOUT_STATE_PATH, json.dumps(payload, ensure_ascii=False, indent=2)
     )
-
-
-def _breakout_snapshot_epoch(value: Any) -> Optional[float]:
-    """Normalize a source quote timestamp or persisted ISO timestamp to epoch seconds."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        number = float(value)
-        return number if math.isfinite(number) and number > 0 else None
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).strip())
-    except (TypeError, ValueError):
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=TZ)
-    return parsed.timestamp()
 
 
 def evaluate_watchlist_breakout_states(

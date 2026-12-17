@@ -46,7 +46,8 @@ INTERSECTION_EXPORTS = (
     "DEFAULT_INTERSECTION_CONFIG", "INTERSECTION_CALIBRATION_FILE", "INTERSECTION_CONFIG_VERSION",
     "INTERSECTION_STATE_FILE", "PHASE_ENTRY", "PHASE_EXPIRED", "PHASE_INVALID", "PHASE_LABELS",
     "PHASE_LATCHED", "PHASE_LATE", "PHASE_OBSERVING", "PHASE_ORDER", "PHASE_PRE",
-    "PHASE_RETEST_READY", "PHASE_WAIT_RETEST", "_LEGACY_PHASE_MAP", "_canonical_phase",
+    "PHASE_RETEST_READY", "PHASE_WAIT_RETEST", "_LEGACY_PHASE_MAP", "_breakout_snapshot_epoch",
+    "_canonical_phase",
     "_clock_minutes", "_config_is_safe", "_format_clock", "_intersection_rejection_reasons",
     "_late_filter_reasons", "_minute_freshness", "_parse_intersection_datetime", "_pre_gates",
     "_predict_trigger_price", "_pullback_zone", "compute_pre_intersection",
@@ -60,7 +61,8 @@ NET_EXPORTS = (
     "_HOST_FAILURES", "_em_clear_cooldown", "_em_in_cooldown", "_em_read_cooldown",
     "_em_set_cooldown", "_mark_host_failed", "_mark_host_ok", "_rank_urls", "_system_proxy_url",
     "build_url_opener", "fetch_json", "format_network_failure", "requests", "set_network_mode",
-    "network_path",
+    "network_path", "_BUDGET_CTX", "_BudgetCategoryScope", "_current_budget_category",
+    "_get_thread_session", "_is_eastmoney_url", "_reset_thread_session",
 )
 
 # 禁止经门面重定向的名字：读取它们的代码已全部在子模块里，在门面上赋值或 patch
@@ -74,14 +76,20 @@ FACADE_REDIRECT_FORBIDDEN = {
         "INTERSECTION_STATE_FILE", "INTERSECTION_CALIBRATION_FILE",
         # 观察池突破状态机拆走后，门面里已无读取方（交集与观察池两个模块各自导入）
         "_clock_minutes",
+        # 来源时间归一化：交集确认计数与观察池共用，放在较底层的 intersection
+        "_breakout_snapshot_epoch",
     ),
     # load/save_watchlist_breakout_state、evaluate_watchlist_breakout_states、build_watchlist
     # 由核心流水线调用，不在此列。
-    "screening.watchlist": ("WATCHLIST_BREAKOUT_STATE_PATH", "_breakout_snapshot_epoch"),
+    "screening.watchlist": ("WATCHLIST_BREAKOUT_STATE_PATH",),
     "screening.net": (
         "NETWORK_MODE", "requests", "REQUESTS_SESSION", "REQUESTS_DIRECT_SESSION", "UA",
         "SSL_CONTEXT", "_HOST_FAILURES", "_HOST_COOLDOWN", "_EM_COOLDOWN_FILE",
         "_EM_COOLDOWN_BACKOFF", "_em_read_cooldown", "_system_proxy_url", "build_url_opener",
+        # 线程独占 Session 与预算分类上下文：读取方都在 net 内（_BudgetCategoryScope 仍由
+        # fast_track / 引擎经门面使用，不在此列）
+        "_get_thread_session", "_reset_thread_session", "_current_budget_category",
+        "_is_eastmoney_url", "_BUDGET_CTX",
     ),
     # fetch_kline（引擎、shadow_tracker 经门面读取）、enrich_all / kline_source_summary
     # （核心流水线调用）仍有门面读取方，不在此列。
@@ -102,7 +110,7 @@ FACADE_REDIRECT_FORBIDDEN = {
         "INDEX_SECIDS", "SINA_PAGE_SIZE", "SINA_MAX_PAGES", "SECTOR_BOARD_PAGE_SIZE",
         "SECTOR_BOARD_MAX_PAGES", "SECTOR_BOARD_SORT_FIELD", "SECTOR_BOARD_FIELDS",
         "MARKET_FETCH_STATUS", "SECTOR_BOARDS_STATUS", "_sina_number", "fetch_sina_market",
-        "_sector_board_params", "_fetch_sector_page",
+        "_sector_board_params", "_fetch_sector_page", "MARKET_FETCH_MAX_SPAN_SECONDS",
     ),
     # attach_announcement_risks / apply_announcement_pool_gates / ANNOUNCEMENT_SECTIONS
     # （核心流水线使用）仍有门面读取方。tools.data_sources 的几个导入名在门面里仍有绑定
@@ -139,7 +147,8 @@ FACADE_REDIRECT_FORBIDDEN = {
         "flow_negative_samples_from_minutes", "_LOW_OPEN_DAILY_FLOW_CACHE",
         "_LOW_OPEN_DAILY_FLOW_CACHE_LOCK", "EM_FFLOW_DAILY_URLS", "LOW_OPEN_DAILY_FLOW_SESSIONS",
         "LOW_OPEN_DAILY_FLOW_MAX_CODES_PER_ROUND", "LOW_OPEN_DAILY_FLOW_CACHE_SECONDS",
-        "fetch_daily_main_flow_history",
+        "fetch_daily_main_flow_history", "LOW_OPEN_DAILY_FLOW_ENDPOINT_DEGRADE_SECONDS",
+        "LOW_OPEN_WASH_MAX_SECONDS",
     ),
     # 流水线 / 交集与突破状态机 / 看板引擎经门面调用的不在此列：_should_exclude_from_low_absorb、
     # classify_flow、evaluate_dominance_type、flow_veto_reason、low_open_wash_rows、
@@ -154,6 +163,7 @@ FACADE_REDIRECT_FORBIDDEN = {
 
 DAILY_FLOW_EXPORTS = (
     "EM_FFLOW_DAILY_URLS", "LOW_OPEN_DAILY_FLOW_CACHE_SECONDS",
+    "LOW_OPEN_DAILY_FLOW_ENDPOINT_DEGRADE_SECONDS", "LOW_OPEN_WASH_MAX_SECONDS",
     "LOW_OPEN_DAILY_FLOW_MAX_CODES_PER_ROUND", "LOW_OPEN_DAILY_FLOW_SESSIONS",
     "fetch_daily_main_flow_history",
 )
@@ -196,7 +206,8 @@ MARKET_EXPORTS = (
     "CLIST_FIELDS", "CLIST_STARTUP_URLS", "CLIST_URLS", "EASTMONEY_UT", "INDEX_SECIDS",
     "INDEX_URLS", "MARKET_FETCH_STATUS", "SECTOR_BOARDS_STATUS", "SECTOR_BOARD_FIELDS",
     "SECTOR_BOARD_MAX_PAGES", "SECTOR_BOARD_PAGE_SIZE", "SECTOR_BOARD_SORT_FIELD",
-    "SINA_MARKET_URL", "SINA_MAX_PAGES", "SINA_PAGE_SIZE", "_fetch_sector_page",
+    "SINA_MARKET_URL", "SINA_MAX_PAGES", "SINA_PAGE_SIZE", "MARKET_FETCH_MAX_SPAN_SECONDS",
+    "_fetch_sector_page",
     "_normalize_sina_row", "_sector_board_params", "_sina_number", "fetch_indices",
     "fetch_market", "fetch_sector_indices", "fetch_sina_market", "get_market_fetch_status",
 )
@@ -208,7 +219,7 @@ KLINE_EXPORTS = (
     "TENCENT_KLINE_URLS", "_kline_fallback_codes", "_kline_mismatch_codes", "_kline_reference",
     "_note_sina_fallback_code", "_note_sina_kline_fallback", "_note_tencent_kline_result",
     "_parse_sina_kline", "_parse_tencent_qfq_kline", "_record_kline_reference",
-    "_tencent_kline_ready", "enrich", "enrich_all", "fetch_kline", "kline_source_summary",
+    "_tencent_kline_ready", "enrich", "enrich_all", "enrich_with_kline", "fetch_kline", "kline_source_summary",
     "parse_k_rows",
 )
 
@@ -221,7 +232,8 @@ REBOUND_SCALARS_NOT_EXPORTED = {
     "screening.sources.announcements": ("_ANNOUNCEMENT_RISK_CACHE",),
     "screening.sources.flow": (
         "_FLOW_MINUTE_ROUND_EXPECTED_DATE", "_FLOW_MINUTE_LAST_REQUEST_AT",
-        "_LOW_ABSORB_UNVERIFIED_COUNT",
+        "_LOW_ABSORB_UNVERIFIED_COUNT", "_LOW_OPEN_DAILY_FLOW_DEGRADED_UNTIL",
+        "_LOW_OPEN_DAILY_FLOW_DEGRADED_REASON",
     ),
 }
 
@@ -234,7 +246,7 @@ RENDER_EXPORTS = (
 
 
 WATCHLIST_EXPORTS = (
-    "WATCHLIST_BREAKOUT_STATE_PATH", "_breakout_snapshot_epoch", "build_watchlist",
+    "WATCHLIST_BREAKOUT_STATE_PATH", "build_watchlist",
     "evaluate_watchlist_breakout_states", "load_watchlist_breakout_state",
     "save_watchlist_breakout_state",
 )

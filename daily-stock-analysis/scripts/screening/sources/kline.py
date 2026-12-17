@@ -14,11 +14,18 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 SCRIPT_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import eastmoney_registry  # noqa: E402  东财端点注册表 + 全局请求预算/429冷却
 import runtime_paths  # noqa: E402,F401
 import tencent_kline  # noqa: E402  腾讯日 K 主机列表单一来源
 from screening.market_warnings import MARKET_WARNINGS  # noqa: E402
 from screening.model import Enriched, avg, is_number, normalize_row, secid_for  # noqa: E402
-from screening.net import _mark_host_failed, _mark_host_ok, _rank_urls, fetch_json  # noqa: E402
+from screening.net import (  # noqa: E402
+    _BudgetCategoryScope,
+    _mark_host_failed,
+    _mark_host_ok,
+    _rank_urls,
+    fetch_json,
+)
 
 # 腾讯日 K 主机列表收口在 tencent_kline 模块（引擎 / 看板 / 命令行工具共用一份），
 # 单一来源避免"改一处漏三处"；WAF 实测记录见该模块 docstring。
@@ -169,6 +176,7 @@ KLINE_SOURCE_LABELS = {
     "tencent_qfq": "腾讯前复权日K",
     "sina_daily": "新浪日K(可能不复权)",
     "eastmoney_qfq": "东财前复权日K",
+    "local_qfq_snapshot": "本地前复权历史 + 盘中日K",
 }
 
 
@@ -241,17 +249,21 @@ def fetch_kline(code: str, limit: int = 90) -> Tuple[List[Dict[str, float]], str
         _note_tencent_kline_result(True if not all_hosts_failed else False)
     # 2. 东财 push2his 前复权（并列备源，与腾讯非同厂商）。列序与腾讯 qfqday 前 6 列一致，
     #    因此共用 parse_k_rows。2026-09-25 该路径曾被断而停用，09-28 复测恢复。
-    for url in _rank_urls(EM_KLINE_URLS):
+    # 每只股票最多试两个东财主机，每个主机只走一条路径且不重试。
+    for url in _rank_urls(EM_KLINE_URLS)[:2]:
         try:
-            data = fetch_json(url, {
-                "secid": secid_for(code),
-                "klt": 101,          # 日线
-                "fqt": 1,            # 前复权
-                "lmt": limit,
-                "end": "20500101",
-                "fields1": EM_KLINE_FIELDS1,
-                "fields2": EM_KLINE_FIELDS2,
-            }, timeout=5, retries=1)
+            with _BudgetCategoryScope("kline"):
+                data = fetch_json(url, {
+                    "secid": secid_for(code),
+                    "klt": 101,          # 日线
+                    "fqt": 1,            # 前复权
+                    "lmt": limit,
+                    "end": "20500101",
+                    "fields1": EM_KLINE_FIELDS1,
+                    "fields2": EM_KLINE_FIELDS2,
+                }, timeout=5, max_routes=1)
+        except (eastmoney_registry.EastmoneyRateLimited, eastmoney_registry.EastmoneyBudgetExceeded):
+            break
         except Exception:
             _mark_host_failed(url)
             continue
@@ -286,9 +298,16 @@ def fetch_kline(code: str, limit: int = 90) -> Tuple[List[Dict[str, float]], str
 def enrich(
     row: Dict[str, Any],
     fetch_kline_fn: Optional[Callable[..., Tuple[List[Dict[str, float]], str]]] = None,
+    snapshot_kline_fn: Optional[Callable[..., Tuple[List[Dict[str, float]], str]]] = None,
 ) -> Optional[Enriched]:
     r = normalize_row(row)
-    rows, source = (fetch_kline_fn or fetch_kline)(r["code"], 90)
+    rows, source = (
+        snapshot_kline_fn(r) if snapshot_kline_fn else (fetch_kline_fn or fetch_kline)(r["code"], 90)
+    )
+    return enrich_with_kline(r, rows, source)
+
+
+def enrich_with_kline(r, rows, source) -> Optional[Enriched]:
     if len(rows) < 65:
         return None
     closes = [x["close"] for x in rows]
@@ -345,13 +364,14 @@ def enrich_all(
     rows: List[Dict[str, Any]],
     workers: int,
     fetch_kline_fn: Optional[Callable[..., Tuple[List[Dict[str, float]], str]]] = None,
+    snapshot_kline_fn: Optional[Callable[..., Tuple[List[Dict[str, float]], str]]] = None,
 ) -> Tuple[List[Enriched], List[str]]:
     # 结果按输入顺序返回，而不是线程完成顺序：下游（如低开洗盘每轮 20 只的
     # 历史资金查询额度）按列表先后分配，完成顺序会让同一份行情每次结果不同。
     out: List[Enriched] = []
     errors: List[str] = []
     with futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        submitted = [(pool.submit(enrich, r, fetch_kline_fn), str(r.get("f12"))) for r in rows]
+        submitted = [(pool.submit(enrich, r, fetch_kline_fn, snapshot_kline_fn), str(r.get("f12"))) for r in rows]
         for fut, code in submitted:
             try:
                 item = fut.result()

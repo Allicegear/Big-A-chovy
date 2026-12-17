@@ -3,7 +3,8 @@
 快照文件路径来自 runtime_paths（随 A_SHARE_STATE_DIR 隔离），写入经 state_commit 回合
 提交门。分钟序列的每轮预算 / 限速 / 缓存是本模块的进程级状态；其中用 global 重新绑定
 的标量（_FLOW_MINUTE_ROUND_EXPECTED_DATE、_FLOW_MINUTE_LAST_REQUEST_AT、
-_LOW_ABSORB_UNVERIFIED_COUNT）核心门面不导出，读取请用本模块属性或对应函数。
+_LOW_ABSORB_UNVERIFIED_COUNT、_LOW_OPEN_DAILY_FLOW_DEGRADED_UNTIL、
+_LOW_OPEN_DAILY_FLOW_DEGRADED_REASON）核心门面不导出，读取请用本模块属性或对应函数。
 """
 from __future__ import annotations
 
@@ -24,20 +25,24 @@ for _p in (str(_PROJECT_ROOT), str(SCRIPT_DIR)):
         sys.path.insert(0, _p)
 from tools.rule_config import RULE_CONFIG  # noqa: E402
 
+import eastmoney_registry  # noqa: E402  东财端点注册表 + 全局请求预算/429冷却
 import runtime_paths  # noqa: E402  运行状态路径唯一来源
 import state_commit  # noqa: E402  回合状态提交门
 from screening.model import Enriched, is_number, secid_for  # noqa: E402
-from screening.net import _mark_host_failed, _mark_host_ok, _rank_urls, fetch_json  # noqa: E402
+from screening.net import (  # noqa: E402
+    _BudgetCategoryScope,
+    _mark_host_failed,
+    _mark_host_ok,
+    _rank_urls,
+    fetch_json,
+)
 
 SCREENING_CONFIG = RULE_CONFIG["screening"]
 TZ = ZoneInfo("Asia/Shanghai")
 
 # 当日 1 分钟累计资金流序列。本地快照够不着 5/15 分钟基准时用它兜底，
 # 只走 push2 系主机的 /webguest 路由（push2his 无 /webguest，standards 路由已下线）。
-EM_FFLOW_MINUTE_URLS = [
-    "https://push2.eastmoney.com/webguest/api/qt/stock/fflow/kline/get",
-    "https://82.push2.eastmoney.com/webguest/api/qt/stock/fflow/kline/get",
-]
+EM_FFLOW_MINUTE_URLS = eastmoney_registry.endpoint_urls("fflow_kline")
 
 
 # ── snapshot & flow classification ──────────────────────────────────────
@@ -457,7 +462,8 @@ def fetch_flow_minutes(code: str, expected_date: Optional[str] = None) -> List[T
     for url in _rank_urls(EM_FFLOW_MINUTE_URLS):
         _pace_flow_minute_request()
         try:
-            data = fetch_json(url, params, timeout=6)
+            with _BudgetCategoryScope("fflow_minute"):
+                data = fetch_json(url, params, timeout=6)
         except Exception as exc:
             last_error = exc
             _mark_host_failed(url)
@@ -551,19 +557,19 @@ def fill_flow_increments_from_fflow(enriched: List[Enriched], expected_date: Opt
 
 # Historical daily capital flow is served by Eastmoney's daykline endpoint.
 # Unlike the webguest intraday endpoint, push2his returns the date series.
-EM_FFLOW_DAILY_URLS = [
-    "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
-    "https://1.push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
-    "https://82.push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
-]
+EM_FFLOW_DAILY_URLS = eastmoney_registry.endpoint_urls("fflow_daykline")
 LOW_OPEN_DAILY_FLOW_SESSIONS = 20
 LOW_OPEN_DAILY_FLOW_MAX_CODES_PER_ROUND = 20
 LOW_OPEN_DAILY_FLOW_CACHE_SECONDS = 12 * 60 * 60
+LOW_OPEN_DAILY_FLOW_ENDPOINT_DEGRADE_SECONDS = 120.0
+LOW_OPEN_WASH_MAX_SECONDS = 8.0
+_LOW_OPEN_DAILY_FLOW_DEGRADED_UNTIL: float = 0.0
+_LOW_OPEN_DAILY_FLOW_DEGRADED_REASON: str = ""
 
 
 # ── 低开洗盘模块（低开≥2% + 高于昨收 + 均价线上 + 当日/20日主力净流入为正）──
 def fetch_daily_main_flow_history(
-    code: str, expected_date: str, *, allow_request: bool = True
+    code: str, expected_date: str, *, allow_request: bool = True, deadline: Optional[float] = None
 ) -> Dict[str, Any]:
     """Fetch 20 completed daily main-flow bars preceding the current market date.
 
@@ -588,6 +594,18 @@ def fetch_daily_main_flow_history(
         return {"status": "unavailable", "sessions": 0, "persistent_net": None,
                 "reason": "本轮历史资金查询额度已用完", "_request_made": False}
 
+    global _LOW_OPEN_DAILY_FLOW_DEGRADED_UNTIL, _LOW_OPEN_DAILY_FLOW_DEGRADED_REASON
+    mono_now = time.monotonic()
+    with _LOW_OPEN_DAILY_FLOW_CACHE_LOCK:
+        if mono_now < _LOW_OPEN_DAILY_FLOW_DEGRADED_UNTIL:
+            return {
+                "status": "unavailable",
+                "sessions": 0,
+                "persistent_net": None,
+                "reason": _LOW_OPEN_DAILY_FLOW_DEGRADED_REASON or "20日日频资金端点短时降级中",
+                "_request_made": False,
+            }
+
     params = {
         "secid": secid_for(code),
         "fields1": "f1,f2,f3,f7",
@@ -599,13 +617,38 @@ def fetch_daily_main_flow_history(
     }
     last_error: Optional[Exception] = None
     best_result: Optional[Dict[str, Any]] = None
+    endpoint_failed = False
     for url in _rank_urls(EM_FFLOW_DAILY_URLS):
+        if deadline is not None and time.monotonic() >= deadline:
+            last_error = TimeoutError("低开洗盘日频资金阶段超时")
+            endpoint_failed = True
+            break
         _pace_flow_minute_request()
+        if deadline is not None and time.monotonic() >= deadline:
+            last_error = TimeoutError("低开洗盘日频资金阶段超时")
+            endpoint_failed = True
+            break
+        req_timeout = 6
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                last_error = TimeoutError("低开洗盘日频资金阶段超时")
+                endpoint_failed = True
+                break
+            req_timeout = min(6.0, rem)
         try:
-            payload = fetch_json(url, params, timeout=6)
+            with _BudgetCategoryScope("fflow_daily"):
+                payload = fetch_json(url, params, timeout=req_timeout, deadline=deadline)
+        except (eastmoney_registry.EastmoneyRateLimited, eastmoney_registry.EastmoneyBudgetExceeded) as exc:
+            last_error = exc
+            endpoint_failed = True
+            break
         except Exception as exc:
             last_error = exc
             _mark_host_failed(url)
+            if eastmoney_registry.classify_request_error(exc) == "disconnect":
+                endpoint_failed = True
+                break
             continue
         data = payload.get("data") if isinstance(payload, dict) else None
         rows = data.get("klines") if isinstance(data, dict) else None
@@ -642,6 +685,10 @@ def fetch_daily_main_flow_history(
             best_result = result
 
     if best_result is None:
+        if endpoint_failed or last_error is not None:
+            with _LOW_OPEN_DAILY_FLOW_CACHE_LOCK:
+                _LOW_OPEN_DAILY_FLOW_DEGRADED_UNTIL = time.monotonic() + LOW_OPEN_DAILY_FLOW_ENDPOINT_DEGRADE_SECONDS
+                _LOW_OPEN_DAILY_FLOW_DEGRADED_REASON = f"20日日频资金端点短时降级({type(last_error).__name__ if last_error else 'unavailable'})"
         best_result = {
             "status": "unavailable", "sessions": 0, "persistent_net": None,
             "reason": str(last_error) if last_error else "历史资金接口无有效数据",
