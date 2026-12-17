@@ -29,9 +29,10 @@ from tools.data_sources.announcements import (  # noqa: E402
 from tools.data_sources.cninfo import CNInfoAnnouncementSource  # noqa: E402
 from tools.data_sources.http import project_http_client  # noqa: E402
 
+import eastmoney_registry  # noqa: E402  东财端点注册表 + 全局请求预算/429冷却
 import runtime_paths  # noqa: E402  运行状态路径唯一来源
 import state_commit  # noqa: E402  原子写入
-from screening.net import fetch_json  # noqa: E402
+from screening.net import _BudgetCategoryScope, fetch_json  # noqa: E402
 from screening.risk import (  # noqa: E402
     RISK_AVOID,
     RISK_CHECKED_VALUES,
@@ -43,7 +44,7 @@ from screening.risk import (  # noqa: E402
 
 RISK_CONFIG = RULE_CONFIG["risk"]
 
-ANNOUNCEMENT_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
+ANNOUNCEMENT_URL = eastmoney_registry.endpoint_urls("anotice")[0]
 
 ANNOUNCEMENT_CACHE_FILE = runtime_paths.state_file(".announcement_risk_cache.json")
 _ANNOUNCEMENT_RISK_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
@@ -187,14 +188,15 @@ def fetch_announcements(code: str, page_size: int = 8) -> List[str]:
     marks the stock unknown instead of upgrading it to clean.
     """
     def _primary() -> Dict[str, Any]:
-        data = fetch_json(ANNOUNCEMENT_URL, {
-            "sr": -1,
-            "page_size": page_size,
-            "page_index": 1,
-            "ann_type": "A",
-            "client_source": "web",
-            "stock_list": code,
-        }, timeout=ANNOUNCEMENT_REQUEST_TIMEOUT_SECONDS, retries=0)
+        with _BudgetCategoryScope("announcement"):
+            data = fetch_json(ANNOUNCEMENT_URL, {
+                "sr": -1,
+                "page_size": page_size,
+                "page_index": 1,
+                "ann_type": "A",
+                "client_source": "web",
+                "stock_list": code,
+            }, timeout=ANNOUNCEMENT_REQUEST_TIMEOUT_SECONDS, retries=0)
         rows = _validate_primary_announcement_response(data, code=code, page_size=page_size)
         return {
             "rows": rows[:page_size],

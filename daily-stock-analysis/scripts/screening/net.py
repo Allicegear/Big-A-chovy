@@ -8,15 +8,18 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import eastmoney_registry  # noqa: E402  东财端点注册表 + 全局请求预算/429冷却
 import runtime_paths  # noqa: E402  运行状态路径唯一来源
 import tls_context  # noqa: E402  TLS 校验上下文唯一来源
 
@@ -31,6 +34,9 @@ except Exception:  # keep stdlib fallback for minimal Python envs
     requests = None
     REQUESTS_SESSION = None
     REQUESTS_DIRECT_SESSION = None
+_ORIG_REQUESTS_SESSION = REQUESTS_SESSION
+_ORIG_REQUESTS_DIRECT_SESSION = REQUESTS_DIRECT_SESSION
+_THREAD_HTTP_SESSIONS = threading.local()
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X) daily-stock-analysis/1.0"
 # 默认做完整证书校验（实测所有行情主机证书链有效）。需要自签 CA 时配置
@@ -189,6 +195,85 @@ def build_url_opener(network_mode: str):
     return urllib.request.build_opener(*handlers)
 
 
+def _get_thread_session(kind: str):
+    """Return a thread-owned reusable requests.Session (preserving test monkeypatches)."""
+    if requests is None:
+        return None
+    if kind == "direct":
+        if REQUESTS_DIRECT_SESSION is not _ORIG_REQUESTS_DIRECT_SESSION:
+            return REQUESTS_DIRECT_SESSION
+    elif kind == "proxy":
+        if REQUESTS_SESSION is not _ORIG_REQUESTS_SESSION:
+            return REQUESTS_SESSION
+    session_cls = getattr(requests, "Session", None)
+    if not callable(session_cls):
+        return REQUESTS_DIRECT_SESSION if kind == "direct" else REQUESTS_SESSION
+    mapping = getattr(_THREAD_HTTP_SESSIONS, "sessions", None)
+    if mapping is None:
+        mapping = {}
+        _THREAD_HTTP_SESSIONS.sessions = mapping
+    sess = mapping.get(kind)
+    if sess is None:
+        sess = session_cls()
+        sess.trust_env = (kind == "proxy")
+        mapping[kind] = sess
+    return sess
+
+
+_BUDGET_CTX = threading.local()
+
+
+class _BudgetCategoryScope:
+    def __init__(self, category: str):
+        self.category = category
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = getattr(_BUDGET_CTX, "category", None)
+        _BUDGET_CTX.category = self.category
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._prev is None:
+            if hasattr(_BUDGET_CTX, "category"):
+                delattr(_BUDGET_CTX, "category")
+        else:
+            _BUDGET_CTX.category = self._prev
+        return False
+
+
+def _current_budget_category(explicit: Optional[str] = None) -> str:
+    if explicit:
+        return explicit
+    return str(getattr(_BUDGET_CTX, "category", None) or "other")
+
+
+def _reset_thread_session(kind: str, session_obj: Any = None, proxy_url: Optional[str] = None) -> None:
+    """Reset only the calling thread's own session after a disconnect."""
+    if proxy_url is not None:
+        network_path.reset_thread_session(proxy_url)
+        return
+    mapping = getattr(_THREAD_HTTP_SESSIONS, "sessions", None)
+    if isinstance(mapping, dict) and mapping.get(kind) is session_obj:
+        old = mapping.pop(kind, None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        return
+    # Also reset network_path's thread-local direct/proxy session if matched.
+    if session_obj is not None and session_obj not in (_ORIG_REQUESTS_DIRECT_SESSION, _ORIG_REQUESTS_SESSION):
+        try:
+            session_obj.close()
+        except Exception:
+            pass
+
+
+def _is_eastmoney_url(url: str) -> bool:
+    return "eastmoney.com" in (url or "").lower()
+
+
 def fetch_json(
     url: str,
     params: Dict[str, Any],
@@ -196,24 +281,42 @@ def fetch_json(
     retries: int = 0,
     *,
     deadline: float | None = None,
+    budget_category: Optional[str] = None,
+    direct_only: bool = False,
+    max_routes: Optional[int] = None,
 ) -> Any:
+    scoped = _current_budget_category(budget_category)
+    effective_category, em_endpoint = eastmoney_registry.infer_budget_category(
+        url, params, explicit=None if scoped == "other" else scoped
+    )
+    # 若线程 scope / 显式参数已给出细分类，保留之；否则用 URL/参数推断结果。
+    if scoped != "other":
+        effective_category = scoped
     errors: Dict[str, str] = {}
     independent_host = "sina.com.cn" in url
+    is_em = _is_eastmoney_url(url)
     if requests is not None:
-        if NETWORK_MODE == "direct":
-            sessions = [("直连", REQUESTS_DIRECT_SESSION)]
+        direct_sess = _get_thread_session("direct")
+        proxy_sess = _get_thread_session("proxy")
+        if direct_only or NETWORK_MODE == "direct":
+            sessions = [("直连", direct_sess)]
         elif NETWORK_MODE == "proxy":
-            sessions = [("系统代理", REQUESTS_SESSION)]
+            sessions = [("系统代理", proxy_sess)]
         elif independent_host:
             # 东财探测失败只说明东财不可用，不能因此把所有候选路径都从新浪
             # 备用源的探测/实际抓取中排除。
             sessions = network_path.ordered_independent_sessions(
-                REQUESTS_DIRECT_SESSION,
+                direct_sess,
                 deadline=deadline,
             )
         else:
             # auto：实测所有路径（直连+各候选代理端口）延迟，最快优先，不依赖系统代理设置
-            sessions = network_path.ordered_sessions(REQUESTS_DIRECT_SESSION)
+            try:
+                sessions = network_path.ordered_sessions(direct_sess, deadline=deadline)
+            except TypeError:
+                sessions = network_path.ordered_sessions(direct_sess)
+        if max_routes is not None:
+            sessions = sessions[:max_routes]
 
     for attempt in range(retries + 1):
         try:
@@ -224,26 +327,69 @@ def fetch_json(
                     "Accept": "application/json,text/plain,*/*",
                     "Accept-Language": "zh-CN,zh;q=0.9",
                 }
-                for label, session in sessions:
+                for route_idx, (label, session) in enumerate(sessions):
                     remaining = deadline - time.monotonic() if deadline is not None else timeout
                     if remaining <= 0:
                         errors[label] = "deadline exceeded"
                         break
+                    if is_em:
+                        cat = "proxy_retry" if route_idx > 0 else effective_category
+                        eastmoney_registry.GLOBAL_EM_BUDGET.acquire(cat, endpoint=em_endpoint)
                     try:
+                        t_req = time.perf_counter()
                         resp = session.get(url, params=params, headers=headers, timeout=min(timeout, remaining),
                                            verify=tls_context.requests_verify())
+                        if is_em:
+                            eastmoney_registry.GLOBAL_EM_BUDGET.record_timing(
+                                time.perf_counter() - t_req,
+                                category=("proxy_retry" if route_idx > 0 else effective_category),
+                                endpoint=em_endpoint,
+                            )
+                        status_code = getattr(resp, "status_code", 200)
+                        if status_code == 429:
+                            if is_em:
+                                hdrs = getattr(resp, "headers", None) or {}
+                                wait_s = eastmoney_registry.GLOBAL_EM_BUDGET.record_429(
+                                    hdrs.get("Retry-After"), source=f"{label}:{url}"
+                                )
+                                raise eastmoney_registry.EastmoneyRateLimited(wait_s)
                         resp.raise_for_status()
+                        try:
+                            payload = resp.json()
+                        except Exception as jexc:
+                            if is_em:
+                                eastmoney_registry.GLOBAL_EM_BUDGET.record_error(
+                                    "json_parse", category=effective_category, endpoint=em_endpoint
+                                )
+                            raise jexc
+                        if is_em and isinstance(payload, dict) and payload.get("rc", 0) not in (0, "0", None):
+                            eastmoney_registry.GLOBAL_EM_BUDGET.record_error(
+                                "em_rc", category=effective_category, endpoint=em_endpoint
+                            )
                         _mark_host_ok(url)
-                        return resp.json()
+                        return payload
+                    except (eastmoney_registry.EastmoneyRateLimited, eastmoney_registry.EastmoneyBudgetExceeded):
+                        raise
                     except Exception as exc:
                         detail = " ".join(str(exc).split())[:220]
                         errors[label] = f"{type(exc).__name__}: {detail}"
-                        # RemoteDisconnected = stale pooled connection; reset pool
+                        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                        if is_em and status_code == 429:
+                            hdrs = getattr(getattr(exc, "response", None), "headers", None) or {}
+                            wait_s = eastmoney_registry.GLOBAL_EM_BUDGET.record_429(
+                                hdrs.get("Retry-After"), source=f"{label}:{url}"
+                            )
+                            raise eastmoney_registry.EastmoneyRateLimited(wait_s) from exc
+                        if is_em:
+                            kind = eastmoney_registry.classify_request_error(exc, status_code=status_code)
+                            eastmoney_registry.GLOBAL_EM_BUDGET.record_error(
+                                kind, category=effective_category, endpoint=em_endpoint
+                            )
+                        # RemoteDisconnected = stale pooled connection; reset ONLY current thread's session
                         if "RemoteDisconnected" in detail or "ConnectionReset" in detail:
-                            try:
-                                session.close()
-                            except Exception:
-                                pass
+                            sess_proxies = getattr(session, "proxies", None) or {}
+                            p_url = sess_proxies.get("https") or sess_proxies.get("http")
+                            _reset_thread_session("proxy" if label == "系统代理" else "direct", session, proxy_url=p_url)
                 _mark_host_failed(url)
                 raise NetworkUnavailable(url, errors)
             query = urllib.parse.urlencode(params)
@@ -270,24 +416,79 @@ def fetch_json(
                     except Exception as exc:
                         errors[label] = f"{type(exc).__name__}: {' '.join(str(exc).split())[:220]}"
             else:
+                if is_em:
+                    eastmoney_registry.GLOBAL_EM_BUDGET.acquire(effective_category, endpoint=em_endpoint)
                 opener = build_url_opener(NETWORK_MODE)
                 remaining = deadline - time.monotonic() if deadline is not None else timeout
                 if remaining <= 0:
                     raise TimeoutError("deadline exceeded")
+                t_req = time.perf_counter()
                 with opener.open(req, timeout=min(timeout, remaining)) as resp:
+                    if getattr(resp, "status", 200) == 429 and is_em:
+                        wait_s = eastmoney_registry.GLOBAL_EM_BUDGET.record_429(
+                            resp.headers.get("Retry-After") if resp.headers else None, source=url
+                        )
+                        raise eastmoney_registry.EastmoneyRateLimited(wait_s)
                     data = resp.read().decode("utf-8", errors="replace")
-                result = json.loads(data)
+                if is_em:
+                    eastmoney_registry.GLOBAL_EM_BUDGET.record_timing(
+                        time.perf_counter() - t_req,
+                        category=effective_category,
+                        endpoint=em_endpoint,
+                    )
+                try:
+                    result = json.loads(data)
+                except Exception as jexc:
+                    if is_em:
+                        eastmoney_registry.GLOBAL_EM_BUDGET.record_error(
+                            "json_parse", category=effective_category, endpoint=em_endpoint
+                        )
+                    raise jexc
                 _mark_host_ok(url)
                 return result
             _mark_host_failed(url)
             raise NetworkUnavailable(url, errors)
+        except (eastmoney_registry.EastmoneyRateLimited, eastmoney_registry.EastmoneyBudgetExceeded):
+            raise
         except NetworkUnavailable:
             pass
+        except urllib.error.HTTPError as exc:
+            if is_em and exc.code == 429:
+                wait_s = eastmoney_registry.GLOBAL_EM_BUDGET.record_429(
+                    exc.headers.get("Retry-After") if exc.headers else None, source=url
+                )
+                raise eastmoney_registry.EastmoneyRateLimited(wait_s) from exc
+            if is_em:
+                eastmoney_registry.GLOBAL_EM_BUDGET.record_error(
+                    "http_403" if exc.code == 403 else "http_other",
+                    category=effective_category,
+                    endpoint=em_endpoint,
+                )
+            detail = " ".join(str(exc).split())[:220]
+            errors["直连" if NETWORK_MODE == "direct" else "系统代理"] = f"{type(exc).__name__}: {detail}"
         except Exception as exc:  # network providers are not fully stable
+            if is_em:
+                eastmoney_registry.GLOBAL_EM_BUDGET.record_error(
+                    eastmoney_registry.classify_request_error(exc),
+                    category=effective_category,
+                    endpoint=em_endpoint,
+                )
             detail = " ".join(str(exc).split())[:220]
             errors["直连" if NETWORK_MODE == "direct" else "系统代理"] = f"{type(exc).__name__}: {detail}"
         if attempt < retries:
             time.sleep(0.5 * (attempt + 1))
-    # 所有路径都失败：丢弃测速缓存，下一次请求重新实测各路径
-    network_path.invalidate()
+    # 仅核心东财端点全部路径失败时才按限频规则丢弃全局测速缓存；
+    # 可选端点（如 fflow_daykline / push2ex / slist）持续断连不得清空全局测速缓存，防止探针风暴。
+    # 非东财源（腾讯/新浪日 K、巨潮公告等）失败与东财路径无关，同样不得清缓存。
+    # 东财 push2his 日 K（category=kline）是「腾讯 → 东财 → 新浪」链的备源，
+    # 该主机常断连但 push2 核心路径正常，不得据此重探。
+    optional_url = (
+        not is_em
+        or effective_category in {"fflow_daily", "sentiment", "theme_slist", "kline"}
+        or "fflow/daykline" in (url or "")
+        or "push2ex.eastmoney.com" in (url or "")
+        or "stock/slist/get" in (url or "")
+    )
+    if not optional_url:
+        network_path.invalidate(reason=f"fetch_failed:{effective_category}", force=False)
     raise NetworkUnavailable(url, errors)

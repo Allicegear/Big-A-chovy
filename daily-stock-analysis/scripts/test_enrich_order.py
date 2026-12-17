@@ -18,7 +18,7 @@ class EnrichAllOrderTest(unittest.TestCase):
     def test_results_follow_input_order_not_completion_order(self):
         rows = [{"f12": f"{600000 + i}"} for i in range(8)]
 
-        def slow_first(row, fetch_kline_fn=None):
+        def slow_first(row, fetch_kline_fn=None, snapshot_kline_fn=None):
             # 越靠前越慢完成：完成顺序与输入顺序正好相反
             index = int(row["f12"]) - 600000
             time.sleep(0.02 * (8 - index))

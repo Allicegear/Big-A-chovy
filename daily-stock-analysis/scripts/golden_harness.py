@@ -241,11 +241,12 @@ def _install_seams(cassette: Cassette, mode: str) -> List[Any]:
     real_fetch_json = screen.fetch_json
     real_request = ds_http.HTTPClient.request
 
-    def fetch_json(url, params, timeout=6, retries=0, *, deadline=None):
+    def fetch_json(url, params, timeout=6, retries=0, *, deadline=None, **options):
+        # options：budget_category / direct_only / max_routes 等只影响真实请求策略，不参与键
         key = _fetch_json_key(url, params)
         if mode == "record":
             try:
-                result = real_fetch_json(url, params, timeout, retries, deadline=deadline)
+                result = real_fetch_json(url, params, timeout, retries, deadline=deadline, **options)
             except screen.NetworkUnavailable as exc:
                 cassette.add(key, {"error": "NetworkUnavailable", "url": exc.url, "errors": exc.errors})
                 raise

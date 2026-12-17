@@ -6,6 +6,7 @@ run_screening_core 调用，经 state_commit 回合提交门落盘。
 from __future__ import annotations
 
 import json
+import math
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -69,6 +70,22 @@ PHASE_ORDER = [
     PHASE_OBSERVING, PHASE_PRE, PHASE_LATCHED,
     PHASE_WAIT_RETEST, PHASE_RETEST_READY, PHASE_ENTRY,
 ]
+
+
+def _breakout_snapshot_epoch(value: Any) -> Optional[float]:
+    """Normalize a source quote timestamp or persisted ISO timestamp to epoch seconds."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        return number if math.isfinite(number) and number > 0 else None
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=TZ)
+    return parsed.timestamp()
 
 
 def _clock_minutes(value: str) -> int:
@@ -418,13 +435,18 @@ def resolve_market_mode(
     宽度 = 上涨家数 / 有效涨跌家数 × 100。数据缺失按 CASH（fail-closed）。
     """
     c = {**DEFAULT_INTERSECTION_CONFIG, **(cfg or {})}
+    degraded_breadth = bool((breadth or {}).get("degraded")) or (breadth or {}).get("resonance_usable") is False
     adv = (breadth or {}).get("adv")
     valid = (breadth or {}).get("valid_change")
     breadth_pct: Optional[float] = None
-    if is_number(adv) and is_number(valid) and valid > 0:
+    if not degraded_breadth and is_number(adv) and is_number(valid) and valid > 0:
         breadth_pct = adv / valid * 100
     reasons: List[str] = []
-    if breadth_pct is None:
+    if degraded_breadth:
+        mode = "CASH"
+        q_reason = (breadth or {}).get("quality_reason") or "行情快照不完整/降级"
+        reasons.append(f"市场宽度不可用({q_reason})，按空仓环境处理")
+    elif breadth_pct is None:
         mode = "CASH"
         reasons.append("市场宽度数据缺失，按空仓环境处理")
     elif breadth_pct >= float(c["market_breadth_normal"]):
@@ -649,11 +671,51 @@ def evaluate_intersection_states(
             return False, f"市场环境CASH(宽度{breadth_pct}%)，暂停新开仓"
         return True, ""
 
-    def _count_confirm(item: Dict[str, Any], count_key: str, snap_key: str, passed: bool) -> int:
-        """连续确认按不同快照计数：同一 snapshot_id 不重复计数（需求6）。"""
+    def _parse_quote_ts(row: Dict[str, Any]) -> Optional[float]:
+        return _breakout_snapshot_epoch(row.get("timestamp") or row.get("f124"))
+
+    def _parse_minute_bar_ts(minute_info: Optional[Dict[str, Any]]) -> Optional[float]:
+        return _breakout_snapshot_epoch((minute_info or {}).get("last_bar_at"))
+
+    def _count_confirm(
+        item: Dict[str, Any],
+        count_key: str,
+        snap_key: str,
+        passed: bool,
+        *,
+        row: Optional[Dict[str, Any]] = None,
+        minute_info: Optional[Dict[str, Any]] = None,
+        check_minute: bool = False,
+    ) -> int:
+        """连续确认按独立新证据计数：同时校验批次 snap_id 与单股来源行情/分时时间严格递增。
+
+        避免“其他股票更新了全市场最大 f124，但目标股行情或分时未更新/时间倒退”时重复计次。
+        """
         if item.get(snap_key) == snap_id:
             return int(item.get(count_key) or 0)
+
+        q_ts_key = f"{snap_key}_quote_ts"
+        m_ts_key = f"{snap_key}_minute_ts"
+        cur_q_ts = _parse_quote_ts(row or {})
+        prev_q_ts = item.get(q_ts_key)
+        cur_m_ts = _parse_minute_bar_ts(minute_info) if check_minute else None
+        prev_m_ts = item.get(m_ts_key) if check_minute else None
+
+        if cur_q_ts is None or (check_minute and cur_m_ts is None):
+            item[count_key] = 0
+            return 0
+
+        # 单股行情时间重复或倒退：不算新证据（不重复计次，也不因旧数据清零）
+        if prev_q_ts is not None and cur_q_ts <= float(prev_q_ts):
+            return int(item.get(count_key) or 0)
+        # 回踩确认场景下，若分时 bar 时间戳存在且未递增（重复或倒退），同样不计新确认
+        if check_minute and cur_m_ts is not None and prev_m_ts is not None and cur_m_ts <= float(prev_m_ts):
+            return int(item.get(count_key) or 0)
+
         item[snap_key] = snap_id
+        item[q_ts_key] = cur_q_ts
+        if check_minute:
+            item[m_ts_key] = cur_m_ts
         item[count_key] = (int(item.get(count_key) or 0) + 1) if passed else 0
         return item[count_key]
 
@@ -835,11 +897,22 @@ def evaluate_intersection_states(
         if not fresh:
             retest_confirmed = False
             item["data_block_reason"] = m_block
+        elif _parse_quote_ts(row) is None or _parse_minute_bar_ts(minute_info) is None:
+            retest_confirmed = False
+            item["data_block_reason"] = "个股行情或分钟K缺少有效来源时间"
         else:
             item["data_block_reason"] = ""
         item["retest_confirmed"] = bool(retest_confirmed)
 
-        count = _count_confirm(item, "consecutive_confirmations", "last_confirm_snapshot_id", retest_confirmed)
+        count = _count_confirm(
+            item,
+            "consecutive_confirmations",
+            "last_confirm_snapshot_id",
+            retest_confirmed,
+            row=row,
+            minute_info=minute_info,
+            check_minute=True,
+        )
 
         if phase == PHASE_WAIT_RETEST:
             if retest_confirmed and count >= 1:
@@ -848,6 +921,7 @@ def evaluate_intersection_states(
         if phase == PHASE_RETEST_READY:
             if not retest_confirmed:
                 item["phase"] = PHASE_WAIT_RETEST    # 确认中断，回到等待并重新计数
+                item["consecutive_confirmations"] = 0
                 return
             if count >= retest_need:                 # 连续第2次确认（不同快照）
                 allowed, block = _entry_allowed(risk, str(row.get("flow_veto") or ""))
@@ -862,6 +936,7 @@ def evaluate_intersection_states(
             # 维持资格需条件持续成立；结构失守但未触发失效 → 退回等待回踩
             if not retest_confirmed:
                 item["phase"] = PHASE_WAIT_RETEST
+                item["consecutive_confirmations"] = 0
                 item["invalid_reason"] = None
             return
 
@@ -972,7 +1047,14 @@ def evaluate_intersection_states(
 
         gate_failures = row.get("gate_failures") or []
         eligible = bool(row.get("pre_intersection_eligible"))
-        count = _count_confirm(item, "pre_confirmations", "last_pre_snapshot_id", eligible)
+        count = _count_confirm(
+            item,
+            "pre_confirmations",
+            "last_pre_snapshot_id",
+            eligible,
+            row=row,
+            check_minute=False,
+        )
 
         display: Optional[str] = None
         if eligible and count >= pre_need:
