@@ -538,7 +538,9 @@ from screening.watchlist import (  # noqa: E402,F401
     build_watchlist,
     evaluate_watchlist_breakout_states,
     load_watchlist_breakout_state,
+    prune_stale_watchlist_state,
     save_watchlist_breakout_state,
+    trading_calendar_is_open,
 )
 
 
@@ -1122,6 +1124,20 @@ def run_screening_core(
         wl_state_payload.get("items") or {}, boards_in_use, holding_codes
     )
     raw_watchlist_codes = {str(row.get("code")) for row in raw_watchlist}
+    # 出池：最近入选距今超过 N 个交易日的老股票不再沿用。必须在并入 result["watchlist"]
+    # （并随后查公告）之前执行，否则被剔除的股票仍会白白消耗公告请求。登记持仓与本轮新候选
+    # 不受此规则约束；日历不可用时不剔除任何条目。
+    prev_wl_items, expired_wl_items = prune_stale_watchlist_state(
+        prev_wl_items, ts.date(),
+        max_trading_days=int(SCREENING_CONFIG["watchlist"].get("max_stale_trading_days") or 0),
+        is_open=trading_calendar_is_open,
+        keep_codes=set(holding_codes) | raw_watchlist_codes,
+    )
+    if expired_wl_items:
+        MARKET_WARNINGS.append(
+            f"观察池出池：{len(expired_wl_items)} 只最近入选已超过 "
+            f"{int(SCREENING_CONFIG['watchlist']['max_stale_trading_days'])} 个交易日，不再沿用旧价位"
+        )
     result["watchlist"] = raw_watchlist + [
         {"code": code, "name": item.get("name") or code}
         for code, item in prev_wl_items.items()

@@ -329,6 +329,9 @@ RULE_CONFIG: Dict[str, Any] = {
             "score_dist60_free_pct": 8.0,
             "score_dist60_scale": 1.0,
             "max_rows": 10,
+            # 最近入选（last_selected_date）距今超过该交易日数的条目移出观察池；0 关闭。
+            # 2026-12-18 盘中实测：当天选中的 13/13 有行情，隔 1 天 2/6，2–3 天 1/11，4 天以上 0/16。
+            "max_stale_trading_days": 3,
         },
         "capital_rank": {
             "score_main_max_points": 35.0,
