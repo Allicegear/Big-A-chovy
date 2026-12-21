@@ -284,7 +284,12 @@ def evaluate_watchlist_breakout_states(
                 cur_phase = "WATCHING"
                 breakout_class = "WATCHING"
                 confirm_count = 0
-                status_note = f"突破但5分量能不足({flow_5m/10000:.0f}万 < 500万)"
+                if math.isnan(flow_5m):
+                    # 5 分钟增量缺失（基准不足）不是"量能不足"：二者门槛结果相同（都不升级），
+                    # 但读者会据此判断资金强弱，缺失必须如实写成缺失。
+                    status_note = "突破但5分钟资金增量缺失（基准不足），无法确认量能，不升级"
+                else:
+                    status_note = f"突破但5分量能不足({flow_5m/10000:.0f}万 < 500万)"
 
         # Persist every newest source quote ID, including snapshots that fail a
         # gate, so replaying that same quote cannot later become a new trigger.
