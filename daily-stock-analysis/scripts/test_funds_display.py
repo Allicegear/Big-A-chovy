@@ -54,7 +54,7 @@ console.log(JSON.stringify({
 }));
 """
         output = subprocess.run(
-            [NODE, "-e", script, str(APP)], capture_output=True, text=True, check=True,
+            [NODE, "-e", script, str(APP)], capture_output=True, text=True, encoding="utf-8", check=True,
         )
         cls.result = json.loads(output.stdout)
 
