@@ -74,6 +74,12 @@ STATE_FILES = (
     "last_valid_result.json",
 )
 
+# 只作为输入带进临时状态目录、不参与场景结束后的状态比较的文件。
+# 交易日历缓存：观察池出池规则按交易日算，只读本地缓存（不联网）；回放用临时状态目录，
+# 不带上它规则就查不到日历而退化为"不剔除"，回放就检验不到出池。冷启动场景也需要，
+# 所以不受 init 方式限制（warm/empty 都复制）。
+SEED_ONLY_FILES = (".a_share_data_szse_calendar.json",)
+
 _COMMON = ["--mode", "all", "--top", "15"]
 
 # init: empty=空状态（冷启动） / warm=从 seed_state 复制（盘中续跑）
@@ -404,6 +410,9 @@ def _spawn(name: str, mode: str, out_dir: Path, t0: float) -> int:
         for fn in STATE_FILES:
             if (SEED_DIR / fn).exists():
                 shutil.copy2(SEED_DIR / fn, state / fn)
+    for fn in SEED_ONLY_FILES:
+        if (SEED_DIR / fn).exists():
+            shutil.copy2(SEED_DIR / fn, state / fn)
     env = dict(os.environ)
     env.update({
         "A_SHARE_STATE_DIR": str(state),
@@ -427,7 +436,7 @@ def _parse_t0(text: str) -> float:
 def cmd_seed(src: Path) -> None:
     SEED_DIR.mkdir(parents=True, exist_ok=True)
     copied = []
-    for fn in STATE_FILES:
+    for fn in STATE_FILES + SEED_ONLY_FILES:
         if (src / fn).exists():
             shutil.copy2(src / fn, SEED_DIR / fn)
             copied.append(fn)
@@ -491,15 +500,35 @@ def cmd_replay(label: str, names: List[str]) -> None:
         raise SystemExit(f"回放失败的场景：{failed}（见 {out_root}/<场景>/stderr.log）")
 
 
+# 回放中每次都可能不同、与筛选结果内容无关的字段（任何一个出现在比较里都是误报）。
+# 逐个列出并写明来源，新增请同样写明依据，不要笼统地放宽比较。
+NOISE_KEYS = frozenset({
+    "fetch_span_seconds",   # 取数墙钟耗时（market_fetch_status）
+    "rate_limit_delay",     # K 线限速当前延迟（meta.kline_cache_stats）
+    "request_count",        # 背景数据请求数：K 线 miss 走降级路径时多发/少发（market_background.*）
+})
+# 日志性质的文件，不参与比较：回放时没录到的请求清单。K 线取数多线程并发、腾讯熔断时机取决于
+# 线程调度，每次回放落在 cassette 外的请求都不同（集合本身也不稳定，不只是顺序）。
+LOG_ONLY_FILES = frozenset({"misses.json"})
+
+
+def _strip_noise(o: Any) -> Any:
+    if isinstance(o, dict):
+        return {k: _strip_noise(v) for k, v in o.items() if k not in NOISE_KEYS}
+    if isinstance(o, list):
+        return [_strip_noise(v) for v in o]
+    return o
+
+
 def _same_content(pa: Path, pb: Path) -> bool:
     """Markdown 等文本逐字节比较；JSON 解析后比较。
 
     JSON 对象的键顺序不参与比较：公告核验并发执行，缓存/结果字典按线程完成
-    先后插入，生产中本就不固定（两次回放实测仅此差异）。列表顺序仍须一致。
-
-    例外：``misses.json``（回放时未录制的请求）按集合比较。它按线程完成顺序追加，
-    录制时腾讯 K 线熔断的时机取决于线程调度，次序不稳定；内容（哪些请求没录到）才有意义。
+    先后插入，生产中本就不固定。列表顺序仍须一致。比较前剔除 ``NOISE_KEYS`` 里的
+    纯墙钟/计数字段；``LOG_ONLY_FILES`` 里的文件不比较。
     """
+    if pa.name in LOG_ONLY_FILES:
+        return True
     raw_a, raw_b = pa.read_bytes(), pb.read_bytes()
     if raw_a == raw_b:
         return True
@@ -509,9 +538,7 @@ def _same_content(pa: Path, pb: Path) -> bool:
         a, b = json.loads(raw_a), json.loads(raw_b)
     except ValueError:
         return False
-    if pa.name == "misses.json" and isinstance(a, list) and isinstance(b, list):
-        return sorted(map(str, a)) == sorted(map(str, b))
-    return a == b
+    return _strip_noise(a) == _strip_noise(b)
 
 
 def _json_paths_diff(a: Any, b: Any, path: str, out: List[str]) -> None:
