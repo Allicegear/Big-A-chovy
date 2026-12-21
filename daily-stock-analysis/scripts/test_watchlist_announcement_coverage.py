@@ -19,18 +19,23 @@ class WatchlistAnnouncementCoverageTests(unittest.TestCase):
     def run_screen(self, skip_announcements=False):
         current, carried, unavailable = "600301", "600302", "600303"
         prices = [fx.make_enriched(code, "测试", price=12.1) for code in (current, carried, unavailable)]
+        # 沿用的老股票必须带 last_selected_date：没有这个字段的条目会被出池规则视为过期剔除
+        # （见 test_watchlist_expiry）。本用例要验证的是"仍在池里的老股票也会被核验公告"。
         prior = {
             "date": "2026-10-02",
             "items": {
-                code: {"code": code, "trigger_price": 12.0, "no_chase": ">12.3不追"}
+                code: {"code": code, "trigger_price": 12.0, "no_chase": ">12.3不追",
+                       "last_selected_date": "2026-10-01"}
                 for code in (carried, unavailable)
             },
         }
         env = fx.SyntheticEnvironment(
             prices, risk_by_code={current: "clean", carried: "avoid"}, breakout_state=prior,
         )
+        # 日历显式注入，结果不依赖本机有没有日历缓存：10-01 与 10-02 相邻，都是交易日
         with env.active(), patch.object(screen, "build_watchlist", return_value=[watchlist_row(current)]), \
-                patch.object(screen, "low_open_wash_rows", return_value=[]):
+                patch.object(screen, "low_open_wash_rows", return_value=[]), \
+                patch.object(screen, "trading_calendar_is_open", lambda d: d.weekday() < 5):
             result = screen.run_screening_core(
                 screen.ScreeningParams(
                     modes=frozenset({"watchlist"}), workers=1, top=50,

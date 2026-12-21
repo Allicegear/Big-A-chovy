@@ -11,9 +11,9 @@ import json
 import math
 import re
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
@@ -347,6 +347,117 @@ def evaluate_watchlist_breakout_states(
         evaluated_watchlist.append(item_copy)
 
     return evaluated_watchlist, next_state
+
+
+def trading_days_since(last_selected: Any, today: date, is_open: Callable[[date], Optional[bool]]) -> Optional[int]:
+    """从 ``last_selected`` 之后（不含当天）到 ``today``（含当天）之间的交易日个数。
+
+    ``is_open(d)`` 返回该日是否开市；返回 ``None`` 表示日历不可用，此时整体返回 ``None``
+    （调用方据此"不剔除"，而不是退回按工作日估算：长假期间工作日估算会把整池误判为过期）。
+    日期缺失或无法解析也返回 ``None``。未来日期按 0 处理。
+    """
+    if not isinstance(last_selected, str) or not last_selected.strip():
+        return None
+    try:
+        start = date.fromisoformat(last_selected.strip()[:10])
+    except ValueError:
+        return None
+    count, day = 0, start
+    while day < today:
+        day += timedelta(days=1)
+        opened = is_open(day)
+        if opened is None:
+            return None
+        if opened:
+            count += 1
+    return count
+
+
+_CALENDAR_CACHE: Any = None
+
+
+def trading_calendar_is_open(day: date, *, today: Optional[date] = None) -> Optional[bool]:
+    """深交所官方日历（只读本地缓存，不联网）：该日是否开市；缓存里没有则返回 ``None``。
+
+    - 不联网：避免给每一轮筛选增加一个不受预算控制的网络请求。日历缓存由
+      query_calendar / 看板按月写入；查不到时调用方"不剔除"，退化为没有出池规则之前的行为。
+    - 已经过去的日期允许使用**已过期**的缓存条目：过去某天是否开市是不会再变的事实，
+      而缓存只保留 7 天，不放宽的话出池规则每周大部分时间都查不到日历而形同虚设
+      （2026-12-21 实测：10、11 月的条目早已过期，只剩当月可用）。今天及以后的日期仍按
+      有效期判断，因为未来的日历可能调整（临时休市等）。
+    """
+    global _CALENDAR_CACHE
+    try:
+        if _CALENDAR_CACHE is None:
+            from tools.data_sources.cache import JsonCache
+            _CALENDAR_CACHE = JsonCache("szse_calendar")
+        cache = _CALENDAR_CACHE
+        today = today or datetime.now(TZ).date()
+        key = cache.key({"year": day.year, "month": day.month})
+        entry = cache.get(key, ttl=7 * 24 * 3600, allow_stale=day < today)
+        rows = entry.value.get("rows") if entry and isinstance(entry.value, dict) else None
+        if not isinstance(rows, list):
+            return None
+        iso = day.isoformat()
+        row = next((r for r in rows if isinstance(r, dict) and r.get("date") == iso), None)
+        return bool(row["is_open"]) if row is not None and "is_open" in row else None
+    except Exception:
+        return None
+
+
+def prune_stale_watchlist_state(
+    items: Dict[str, Dict[str, Any]],
+    today: date,
+    *,
+    max_trading_days: Optional[int],
+    is_open: Callable[[date], Optional[bool]],
+    keep_codes: Any = (),
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """把"最近入选距今超过 ``max_trading_days`` 个交易日"的条目移出观察池状态。
+
+    返回 ``(保留, 剔除)``。规则（选股框架.md「明日观察池监控」）：
+    - 年龄 = ``trading_days_since(last_selected_date, today)``，年龄 <= N 保留；
+    - ``keep_codes``（登记持仓、本轮新候选）永不剔除；
+    - ``last_selected_date`` 缺失或无法解析：视为过期剔除（否则永远清不掉）；
+    - 日历不可用（带有效日期的条目都算不出年龄，或区间内某天查不到）：不剔除相应条目；
+    - ``max_trading_days`` 为空或 <= 0：关闭规则。
+    只做移出，不修改保留条目。
+    """
+    if not isinstance(max_trading_days, int) or max_trading_days <= 0:
+        return dict(items or {}), {}
+    keep = {str(c) for c in (keep_codes or ())}
+    kept: Dict[str, Dict[str, Any]] = {}
+    ages: Dict[str, Optional[int]] = {}
+    for code, item in (items or {}).items():
+        if str(code) in keep:
+            kept[code] = item
+            continue
+        ages[code] = trading_days_since((item or {}).get("last_selected_date"), today, is_open)
+    # 日历整体不可用 = 每一条带有效日期的条目都算不出年龄。此时什么都不剔除（含缺日期的条目），
+    # 避免把"日历查不到"与"这条数据没有日期"混为一谈。逐条判断，不用"今天/昨天"之类的探针：
+    # 过去日期允许过期缓存而今天不允许，探针在月初或缓存刚过期时会得出相反的结论。
+    dated = [c for c in ages if _date_is_parseable(items[c].get("last_selected_date"))]
+    if dated and all(ages[c] is None for c in dated):
+        return dict(items or {}), {}
+    dropped: Dict[str, Dict[str, Any]] = {}
+    for code, age in ages.items():
+        item = items[code]
+        if age is None:
+            # 日期缺失/无法解析 → 视为过期；日期有效却算不出年龄（区间内某天查不到日历）→ 保守保留
+            (kept if _date_is_parseable(item.get("last_selected_date")) else dropped)[code] = item
+        else:
+            (kept if age <= max_trading_days else dropped)[code] = item
+    return kept, dropped
+
+
+def _date_is_parseable(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        date.fromisoformat(value.strip()[:10])
+        return True
+    except ValueError:
+        return False
 
 
 def build_watchlist(items: List[Enriched], stats: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
