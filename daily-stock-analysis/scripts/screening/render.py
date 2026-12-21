@@ -399,16 +399,27 @@ def render_markdown(result: Dict[str, Any]) -> str:
         # 观察池突破状态机只在 CLI 路径运行；实时看板链路不产出 breakout_phase。
         # 未评估时如实标「未评估 / —」，不默认 WATCHING、0次、✗（那等于伪造状态）。
         breakout_evaluated = any(r.get("breakout_phase") for r in result["watchlist"])
+        # 本轮无行情的行（has_quote 为 False，常见于沿用的老股票）：当前价/涨幅写 "-" 而不是
+        # 0.00（下游 parse_val 把 "-" 当 0.0，verify_t1 的 float() 回退 0.0，与原先一致），
+        # 状态说明点明真实原因，并排在有行情的行之后。没有 has_quote 字段的旧结果按"有行情"处理。
+        quoted = [r for r in result["watchlist"] if r.get("has_quote", True)]
+        unquoted = [r for r in result["watchlist"] if not r.get("has_quote", True)]
         rows = [[
-            r["code"], r["name"], r.get("board_label", ""), _fmt(r.get("price")), pct(r.get("change")), range_position_cell(r), r["industry"], r["structure"],
+            r["code"], r["name"], r.get("board_label", ""),
+            _fmt(r.get("price")) if r.get("has_quote", True) else "-",
+            pct(r.get("change")) if r.get("has_quote", True) else "-",
+            range_position_cell(r), r["industry"], r["structure"],
             r["trigger"], r.get("breakout_phase") or "未评估",
             (f"{r['confirm_count']}次" if r.get("confirm_count") is not None else "—"),
             r.get("dominance_label") or "—", r["buy_zone"], r["invalid"], r["no_chase"],
-            (r.get("status_note", "") or "") + flow_veto_suffix(r), announcement_label(r)
-        ] for r in result["watchlist"]]
+            ("" if r.get("has_quote", True) else "【本轮无行情】")
+            + (r.get("status_note", "") or "") + flow_veto_suffix(r), announcement_label(r)
+        ] for r in quoted + unquoted]
         watchlist_title = (
             "## 明日观察池（含突破升级状态机）" if breakout_evaluated else "## 明日观察池"
         )
+        if unquoted:
+            watchlist_title += f"（本轮有行情 {len(quoted)} 只 / 无行情 {len(unquoted)} 只）"
         lines += ["", watchlist_title, markdown_table(["代码", "名称", "交易板", "当前价", "涨幅", "区间分位", "板块", "结构", "触发价", "突破状态", "确认次数", "超单主导", "低吸区", "失效", "追高禁区", "状态说明", "公告风险"], rows)]
     if result.get("sector_indices"):
         sectors = sorted(result["sector_indices"], key=lambda s: s["change"], reverse=True)

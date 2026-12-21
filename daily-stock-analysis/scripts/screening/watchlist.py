@@ -340,6 +340,9 @@ def evaluate_watchlist_breakout_states(
             "risk_status": risk,
             "status_note": status_note,
             "last_selected_date": last_selected_date,
+            # 本轮是否拿到这只股票的行情（不在本轮预筛范围的老股票没有）。只是本轮的事实，
+            # 不写进持久化状态；报告据此标注，不能用 price==0 判断（停牌股也可能为 0）。
+            "has_quote": e is not None,
         })
         evaluated_watchlist.append(item_copy)
 
