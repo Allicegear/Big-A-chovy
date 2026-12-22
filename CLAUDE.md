@@ -64,6 +64,16 @@ t1_plan: []
 - 行情默认使用 `--network-mode auto`：`daily-stock-analysis/scripts/network_path.py` 并发实测直连、`daily-stock-analysis/scripts/proxy_ports.json` 的 `candidate_ports`、环境代理和 macOS 系统代理，按真实可用延迟择优并在请求失败时重测；不预设代理或直连优先。换代理软件只改 `proxy_ports.json`，不要改代码或依赖具体软件。`--network-mode direct` 仅直连，`--network-mode proxy` 仅使用代理路径。诊断：`python3 daily-stock-analysis/scripts/network_path.py`。
 - 报告、持仓、决策记录、影子库与账户数据均为本地私有；同步前按README检查排除规则。
 
+## 重构金标准（golden master）
+
+改动筛选引擎（`a_share_daily_screen.py`、`daily-stock-analysis/scripts/screening/`）后，用金标准回放证明输出不变；规则变更则应出现且只出现预期差异。
+
+- 数据只在本机、不进 Git：主检出目录下的 `.claude/golden_data/`（`.claude/` 已忽略）。工具默认读项目根的 `.golden_local/`，必须先设环境变量（PowerShell：`$env:GOLDEN_DATA_DIR = "<主检出目录>\.claude\golden_data"`）。未设置时 `test_golden_master` 会因无数据而跳过，不代表通过。
+- 内容：`cassette.json` 为 2026-12-21 真实行情录制（冻结时刻 14:30，6 个场景）；`seed_state/` 为种子状态；`runs/baseline` 为当前基线（观察池出池规则合并之后的输出），`runs/baseline_before_watchlist_expiry` 为该规则之前的旧基线。
+- 验证：`python daily-stock-analysis/scripts/golden_harness.py replay --out <名字>`，再 `compare baseline <名字>`，要求 0 处差异；或直接运行 `test_golden_master.py`。
+- 回放断网、冻结时钟，状态目录全部指向临时目录，不读写真实运行状态。
+- 基线失效的情况：东财等请求参数变化会让 cassette 命不中，需联网重新 `record --t0 <交易日>T14:30` 并重建基线；规则变更经确认后，把新输出作为基线，旧基线改名保留，不要删除。
+
 ## 沟通约定
 
 用户的“继续看筛选”“复盘”“写吧”“ggp”直接执行；重复提问表示继续盯盘。输出规则结果与证据，判断错了对照案例复盘，不以预测替代规则。
