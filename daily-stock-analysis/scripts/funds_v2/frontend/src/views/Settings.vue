@@ -49,6 +49,18 @@ function reset() {
         </div>
       </div>
       <div class="full-card">
+        <h3>交易板范围</h3>
+        <div class="board-options" role="group" aria-label="交易板范围">
+          <label><input type="checkbox" v-model="p.mainBoard" :disabled="!p.chinext" />沪深主板</label>
+          <label><input type="checkbox" v-model="p.chinext" :disabled="!p.mainBoard" />创业板</label>
+        </div>
+        <p>至少保留一个交易板。重点跟踪先筛交易板，再按 3 分钟主力净增量取前 8 只。</p>
+        <p>范围由本机服务共享，也用于过滤资金雷达、全市场资金和同业个股。自选与行业总额不变。</p>
+        <p v-if="!d.boardSynced" role="status">
+          {{ d.frame && d.frame.focusBoard === undefined
+            ? '当前服务尚未加载交易板重选功能，暂时只过滤显示。'
+            : '等待下一轮同步交易板范围…' }}
+        </p>
         <h3>展示偏好</h3>
         <div class="source-form-row">
           默认首页<n-select
@@ -66,7 +78,7 @@ function reset() {
           }}<n-switch v-model:value="p[k]" style="justify-self: start"
         /></label>
         <p>价格区间由本机服务共享，在全市场或重点跟踪页修改。</p>
-        <p>快轨目标 15 秒 · 慢轨目标 90 秒 · 实际时间以行情返回为准</p>
+        <p>快轨目标 15 秒 · 全市场 60 或 90 秒（数据源管理） · 板块按需 90 秒 · 实际时间以行情返回为准</p>
       </div>
     </div>
   </div>

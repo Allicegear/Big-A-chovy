@@ -3,8 +3,9 @@ import { NDataTable, type DataTableColumns } from 'naive-ui';
 import { h, computed, onMounted, onBeforeUnmount, ref } from 'vue';
 import { ArrowDown, ArrowUp } from 'lucide-vue-next';
 import StockActions from './StockActions.vue';
-import { type Board, type Stock, amount, pct, money, tone, clock } from '../api';
+import { type Board, type Stock, lots, multiple, amount, pct, money, tone, clock } from '../api';
 import { usePrefs, useDesk } from '../stores/workspace';
+import { tagRules } from '../radarTags';
 type Row = Stock | Board;
 const p = defineProps<{
   page: string;
@@ -26,7 +27,7 @@ function rowProps(r: Row) {
   return {
     tabindex: 0,
     [p.page === 'sectors' ? 'data-sector-code' : 'data-row-code']: r.code,
-    class: r.code === p.current ? 'chosen' : '',
+    class: [r.code === p.current ? 'chosen' : '', 'radarSignals' in r && r.radarSignals?.length ? 'signal-row' : ''].join(' '),
     onClick: () => emit('select', r.code),
     onKeydown: (e: KeyboardEvent) => {
       if (e.target === e.currentTarget && e.key === 'Enter') emit('select', r.code);
@@ -40,10 +41,13 @@ function header(label: string, k: number) {
       p.order === k ? h(p.dir < 0 ? ArrowDown : ArrowUp, { size: 12 }) : null,
     ]);
 }
-const compact = ref(false);
+const compact = ref(false), showLots = ref(false);
 let observer: ResizeObserver;
 onMounted(() => {
-  observer = new ResizeObserver(([entry]) => (compact.value = entry.contentRect.width < 805));
+  observer = new ResizeObserver(([entry]) => {
+    compact.value = entry.contentRect.width < 860;
+    showLots.value = entry.contentRect.width >= 1020;
+  });
   observer.observe(table.value!.$el);
 });
 onBeforeUnmount(() => observer?.disconnect());
@@ -52,6 +56,10 @@ function status(r: Row) {
 
   const s = r as Stock,
     [m, l] = s.radarFlow;
+  if (radar && !p.missing && s.inflowCheck?.warningAt) {
+    const failed = !!s.inflowCheck.failedAt;
+    return h('span', { class: failed ? 'tag tag-down' : 'tag tag-warn' }, failed ? '已证伪' : '反转预警');
+  }
   const text =
     s.quoteSource === 'priceOnly' ? '仅价格 · 等资金' : s.price == null
       ? s.observation
@@ -66,6 +74,11 @@ function status(r: Row) {
                 ? '双流出'
                 : '仅观察'
           : s.observation;
+  if (s.priorityWatch && !p.missing && (radar || p.page === 'focus'))
+    return h('span', {
+      class: 'tag tag-warn priority-watch',
+      title: '开盘涨幅在 ±1% 内（不含边界），现价在均价下方 1% 内或等于均价，连续至少两次双流入。原状态：' + text,
+    }, '重点观察');
   return h(
     'span',
     { class: ['tag', text === '双流入' ? 'tag-up' : text === '双流出' ? 'tag-down' : 'tag-plain'] },
@@ -83,6 +96,12 @@ const columns = computed<DataTableColumns<Row>>(() => {
       title: header(label, k),
       align: 'right' as const,
       render: (r: Row) => {
+        const selected = (r as Stock).selection3m;
+        if (k === 180 && selected && !p.missing && !r.windows[k]) {
+          return h('div', { class: 'flow-cell', title: '入选时的历史增量，未参与实时排序' }, [
+            money(selected.net), h('small', '入选 ' + clock(selected.asOf)),
+          ]);
+        }
         const v = read(r),
           w = r.windows[k],
           slow = w?.baseline_source === 'slow';
@@ -92,7 +111,9 @@ const columns = computed<DataTableColumns<Row>>(() => {
           [
             board ? amount(v) : money(v),
             v ? h('i', { style: { width: (Math.abs(v) * 100) / max + '%' } }) : null,
-            slow ? h('small', '慢轨基准 · ' + w.span_seconds + ' 秒') : null,
+            w?.asOf ? h('small', '截至 ' + clock(w.asOf)) :
+              slow ? h('small', '慢轨基准 · ' + w.span_seconds + ' 秒') :
+              w?.baseline_source === 'fast' ? h('small', '快轨基准 · ' + w.span_seconds + ' 秒') : null,
           ],
         );
       },
@@ -113,6 +134,8 @@ const columns = computed<DataTableColumns<Row>>(() => {
               { class: 'stock-sub' },
               r.code + ('sector' in r && prefs.industry ? ' · ' + r.sector : ''),
             ),
+            radar && 'radarSignals' in r && r.radarSignals?.length
+              ? h('div',{class:'limit-badges'},r.radarSignals.map(k=>h('span',{'data-signal':k,title:tagRules[k][1]},tagRules[k][0]))) : null,
             compact.value && !board ? status(r) : null,
           ]),
         ]),
@@ -136,6 +159,19 @@ const columns = computed<DataTableColumns<Row>>(() => {
         ]);
       },
     });
+  if (radar || p.page === 'focus') {
+    cols.push({
+      key: -7, title: header('开盘涨幅', -7), width: 88, align: 'right',
+      render: (r) => {
+        const value = (r as Stock).openPct;
+        if (value == null) return h('span', { class: 'val-miss', title: '暂无开盘价或昨收价' }, '—');
+        const label = value > 0 ? '高开' : value < 0 ? '低开' : '平开';
+        return h('div', { class: tone(value), title: '今日开盘价相对昨收价的涨跌幅' }, [
+          pct(value), h('small', { style: 'display:block;font-size:11px;line-height:15px;color:inherit' }, label),
+        ]);
+      },
+    });
+  }
   cols.push({
     key: 'pct',
     title: header(radar ? '30秒涨跌' : '涨跌幅', -1),
@@ -172,6 +208,26 @@ const columns = computed<DataTableColumns<Row>>(() => {
       children: periods.map((k) =>
         flow(k, k === 30 ? '约30秒' : k / 60 + '分钟', (r) => (p.missing ? null : r.windows[k]?.net)),
       ),
+    });
+  }
+  if (!market) {
+    if (showLots.value) {
+      for (const [n, key] of [[30, -5], [60, -6]] as const) {
+        cols.push({
+          key, title: header(n === 30 ? '30秒量·手' : '1分钟量·手', key),
+          width: 86, align: 'right',
+          render: (r) => {
+            const v = (r as Stock).volume, span = v?.[n === 30 ? 'span30' : 'span60'];
+            return h('span', { title: span ? '实际 ' + span.toFixed(1) + ' 秒' : '等待有效成交量' },
+              lots(v?.[n === 30 ? 'lots30' : 'lots60']));
+          },
+        });
+      }
+    }
+    cols.push({
+      key: -4, title: header('放量倍数', -4), width: 80, align: 'right',
+      render: (r) => h('span', { title: '近 30 秒每秒成交手数 ÷ 此前 60 秒每秒成交手数' },
+        multiple((r as Stock).volume?.ratio)),
     });
   }
   if (prefs.gap)
